@@ -69,10 +69,12 @@ def refresh(kit_id, profile_name):
         installed(kit_id, profile_name)
     answer = _reload(home)
     ready = bool(answer and answer.get('reloaded'))
+    next_step = 'Verify tool discovery and a library search/read in a fresh target-profile session.'
+    if not answer or answer.get('error'):
+        next_step = 'Resolve the host CLI response before opening a fresh target-profile session.'
     return {'profile_name': profile_name, 'kit_id': kit_id, 'profile_home': str(home),
             'status': 'profile-reloaded' if ready else 'reload-pending', 'host_response': answer,
-            'next': 'Verify tool discovery and a library search/read in a fresh target-profile session.' if ready else
-                    'Resolve the host reload response before claiming the installed profile is ready.',
+            'next': next_step,
             'scope': 'Public Hermes CLI disable/enable for this generated profile; user adoption and observed task success retain separate evidence.'}
 
 
@@ -161,7 +163,7 @@ def prepare(store, library, kit_id, profile_name, host_settings=None):
         if selection:
             config['model'] = selection
     (destination / 'config.yaml').write_text(yaml.safe_dump(config), encoding='utf8')
-    manifest = {'name': profile_name, 'version': '0.1.0', 'description': kit.goal,
+    manifest = {'name': profile_name, 'version': '0.2.0', 'description': kit.goal,
                 'hermes_requires': '>=0.23.1',
                 'distribution_owned': ['SOUL.md', 'config.yaml', 'plugins']}
     (destination / 'distribution.yaml').write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf8')

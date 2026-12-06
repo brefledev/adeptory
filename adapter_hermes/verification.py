@@ -1,7 +1,9 @@
 """Read a completed native task from its observed CLI invocation and stream."""
 import json
 from pathlib import Path, PureWindowsPath
+import re
 import shlex
+import sys
 
 try:
     from ..core.model import KitError
@@ -9,15 +11,42 @@ except ImportError:
     from core.model import KitError
 
 
+_POSIX_SHELL_PART = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|([;&|<>()\n]+)""", re.DOTALL)
+
+
+def _join_posix_line(match):
+    part = match[0]
+    if part.startswith('"'):
+        return re.sub(r'\\.', lambda escape: '' if escape[0] == '\\\n' else escape[0],
+                      part, flags=re.DOTALL)
+    return '' if part == '\\\n' else part
+
+
+def _native_invocation(command):
+    if sys.platform == 'win32':
+        tokens = [part.strip('"\'') for part in shlex.split(command, posix=False)]
+        if tokens and tokens[0] == '&':
+            tokens = tokens[1:]
+        redirect = tokens.index('>') if '>' in tokens else len(tokens)
+        return tokens[:redirect], tokens[redirect:]
+    command = _POSIX_SHELL_PART.sub(_join_posix_line, command).strip()
+    operators = [part for part in _POSIX_SHELL_PART.finditer(command) if part[1]]
+    if not operators:
+        return shlex.split(command), []
+    first = operators[0]
+    tokens = shlex.split(command[:first.start()])
+    if len(operators) != 1 or first[1] != '>':
+        return tokens, None
+    return tokens, ['>', *shlex.split(command[first.end():])]
+
+
 def native_profile_name(command):
     if not isinstance(command, str):
         return None
     try:
-        tokens = [part.strip('\"\'') for part in shlex.split(command, posix=False)]
+        tokens, _ = _native_invocation(command)
     except ValueError:
         return None
-    if tokens and tokens[0] == '&':
-        tokens.pop(0)
     if (len(tokens) >= 4 and PureWindowsPath(tokens[0]).name.lower() in {'hermes', 'hermes.exe'}
             and tokens[1] in {'-p', '--profile'} and tokens[3] == 'chat'):
         return tokens[2]
@@ -30,22 +59,20 @@ def native_task_result(record, profile_name, *, completion=None, profile_home=No
     if record.get('tool') != 'terminal' or not isinstance(command, str):
         raise KitError(error)
     try:
-        tokens = [part.strip('\"\'') for part in shlex.split(command, posix=False)]
+        tokens, redirect = _native_invocation(command)
     except ValueError as exc:
         raise KitError(error) from exc
-    if tokens and tokens[0] == '&':
-        tokens.pop(0)
+    if redirect is None:
+        raise KitError(error)
     output_path = None
-    if '>' in tokens:
-        redirect = tokens.index('>')
-        if redirect != len(tokens) - 2 or profile_home is None:
+    if redirect:
+        if len(redirect) != 2 or profile_home is None:
             raise KitError(error)
-        output_path = Path(tokens[-1])
+        output_path = Path(redirect[1])
         workspace = Path(profile_home) / 'workspace'
         if (not output_path.is_absolute() or not output_path.resolve().is_relative_to(workspace.resolve())
                 or not output_path.is_file()):
             raise KitError('Native verification output must be retained inside the builder profile workspace.')
-        tokens = tokens[:redirect]
     if (len(tokens) < 5 or PureWindowsPath(tokens[0]).name.lower() not in {'hermes', 'hermes.exe'}
             or tokens[1] not in {'-p', '--profile'} or tokens[2:4] != [profile_name, 'chat']):
         raise KitError(error)

@@ -1,12 +1,13 @@
 """Native delivery requires task output from the selected installed revision."""
 import json
 from pathlib import Path
+import shlex
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from adapter_hermes.profile_bundle import installed
-from adapter_hermes.verification import native_task_result
+from adapter_hermes.verification import native_profile_name, native_task_result
 from core.model import KitError
 from tests import test_construction_controller as fixtures
 
@@ -17,12 +18,49 @@ class NativeTaskResultTests(unittest.TestCase):
                   {'type': 'result', 'session_id': 'native-session', 'exit_code': 0,
                    'text': 'The supplied record lacks the required amount.'}]
         return {'tool': 'terminal', 'args': {'command': command or
-            '& "C:/Hermes/hermes.exe" -p synthetic-target chat --oneshot --format stream-json --query-file "C:/case prompt.txt"'},
+            'hermes -p synthetic-target chat --oneshot --format stream-json --query-file "case prompt.txt"'},
             'result': {'exit_code': 0, 'output': '\n'.join(json.dumps(event) for event in events), **result}}
 
     def test_native_task_result_preserves_actual_final_text(self):
         self.assertEqual(native_task_result(self.receipt(), 'synthetic-target'),
                          'The supplied record lacks the required amount.')
+
+    def test_powershell_call_operator_and_quoted_path(self):
+        command = ('& "C:/Hermes Agent/hermes.exe" -p synthetic-target chat '
+                   '--oneshot --format stream-json --query-file "C:/case prompt.txt"')
+        with patch('adapter_hermes.verification.sys.platform', 'win32'):
+            self.assertEqual(native_profile_name(command), 'synthetic-target')
+            self.assertEqual(native_task_result(self.receipt(command), 'synthetic-target'),
+                             'The supplied record lacks the required amount.')
+
+    def test_posix_quoted_operator_is_query_text(self):
+        command = "hermes -p synthetic-target chat --oneshot --format stream-json --query '>'"
+        with patch('adapter_hermes.verification.sys.platform', 'linux'), tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(native_profile_name(command), 'synthetic-target')
+            self.assertEqual(native_task_result(self.receipt(command), 'synthetic-target'),
+                             'The supplied record lacks the required amount.')
+            home = Path(directory)
+            path = home / 'workspace' / 'native check.jsonl'
+            path.parent.mkdir()
+            path.write_text(self.receipt()['result']['output'], encoding='utf8')
+            redirected = self.receipt(command + '>' + shlex.quote(str(path)), output='')
+            self.assertEqual(native_task_result(redirected, 'synthetic-target', profile_home=home),
+                             'The supplied record lacks the required amount.')
+
+    def test_posix_query_file_with_spaces_and_apostrophe(self):
+        command = shlex.join(['/opt/Hermes Agent/bin/hermes', '-p', 'synthetic-target',
+                              'chat', '--oneshot', '--format', 'stream-json',
+                              '--query-file', "/tmp/specialist's query with spaces.txt"])
+        with patch('adapter_hermes.verification.sys.platform', 'linux'):
+            self.assertEqual(native_profile_name(command), 'synthetic-target')
+            self.assertEqual(native_task_result(self.receipt(command), 'synthetic-target'),
+                             'The supplied record lacks the required amount.')
+            continued = command.replace(' --query-file', ' \\' + '\n  --query-file')
+            self.assertEqual(native_profile_name(continued), 'synthetic-target')
+            self.assertEqual(native_task_result(self.receipt(continued), 'synthetic-target'),
+                             'The supplied record lacks the required amount.')
+            with self.assertRaises(KitError):
+                native_task_result(self.receipt(command + '&& printf done'), 'synthetic-target')
 
     def test_help_wrong_profile_wrappers_and_policy_overrides_fail(self):
         for command in [

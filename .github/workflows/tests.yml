@@ -9,7 +9,13 @@ permissions:
 
 jobs:
   tests:
-    runs-on: windows-latest
+    name: ${{ matrix.name }}
+    strategy:
+      matrix:
+        include:
+          - { name: tests, os: windows-latest }
+          - { name: tests-linux, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

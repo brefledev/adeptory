@@ -1,12 +1,12 @@
 # Validate a release
 
-Run the checks from the repository root with the Python environment used by Hermes. The test suite uses `unittest` and temporary data directories. Hermes supplies PyYAML for profile configuration.
+Run the checks from the repository root on native Linux and Windows. The test suite uses `unittest` and temporary data directories. Use a Python environment with Adeptory's declared PyYAML dependency available.
 
 ## Run the tests
 
-In PowerShell, run the unit and integration tests.
+Run the unit and integration tests.
 
-```powershell
+```text
 python -m unittest discover -s tests -v
 ```
 
@@ -14,17 +14,17 @@ The synthetic fixtures exercise package records, source attribution, library ret
 
 ## Run the catalog check
 
-In PowerShell, run the same validator used for catalog submissions.
+Run the same validator used for catalog submissions.
 
-```powershell
+```text
 hermes plugins validate . --install-deps
 ```
 
 Resolve every failure and read every warning. Validate the exact checkout and commit that the catalog entry will pin. Keep local recordings, diagnostic traces, generated profiles, and build artifacts outside the plugin directory. The install scanner inspects files in that directory.
 
-In PowerShell, inspect registration with Plugin Doctor.
+Inspect registration with Plugin Doctor.
 
-```powershell
+```text
 hermes plugins doctor . --ci
 ```
 
@@ -40,8 +40,10 @@ The manifest declares seven tools, four hooks, and two middleware registrations.
 6. Give that profile an ordinary task and compare its result with independent expected evidence.
 7. Stop a separate unfinished test build, reopen its conversation, and confirm that an explicit request resumes its saved progress.
 
+For CLI delivery, run the returned verification command through the builder's `terminal` tool. It opens a fresh session in the target profile. Use a quoted `--query-file` path with spaces and retain the `stream-json` output. If refresh succeeds and reports `reload-pending`, check that the fresh session can discover Adeptory's tools and read its library before completing delivery.
+
 Record the candidate commit, host version, model, input, tool results, expected result, comparison, and remaining limits. Use isolated synthetic inputs. Preserve other people's profiles, requests, and sessions.
 
 ## Prepare the catalog entry
 
-Follow the [official catalog submission guide](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission). Pin the entry to the full 40-character commit that passed validation. Disclose model usage, host tool access, profile storage, generated-profile installation, and the CLI actions listed in [Hermes integration](api-evidence.md).
+Publish the Adeptory source release first. Then follow the [official catalog submission guide](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission) and pin the entry to the full 40-character release commit that passed validation. Update the listed platforms using the observed release checks. Disclose model usage, host tool access, profile storage, generated-profile installation, and the CLI actions listed in [Hermes integration](api-evidence.md).

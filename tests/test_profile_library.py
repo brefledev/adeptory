@@ -258,6 +258,12 @@ class ProfileLibraryTests(unittest.TestCase):
                 'operation': 'refresh_profile', 'kit_id': self.kit, 'profile_name': 'generated-profile'}, 'chat'))
             self.assertEqual(result['status'], 'reload-pending')
             self.assertEqual(result['host_response']['error'], 'busy')
+        with patch('adapter_hermes.profile_bundle._profile_home', return_value=home), \
+             patch('adapter_hermes.profile_bundle._reload', return_value={'reloaded': False}):
+            result = json.loads(self.runtime.tool('adeptory_build', {
+                'operation': 'refresh_profile', 'kit_id': self.kit, 'profile_name': 'generated-profile'}, 'chat'))
+            self.assertEqual(result['status'], 'reload-pending')
+            self.assertIn('fresh target-profile session', result['next'])
 
     def test_generated_profile_refresh_waits_for_cold_dependency_preparation(self):
         import subprocess

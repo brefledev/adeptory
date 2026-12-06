@@ -40,17 +40,19 @@ Read [Tool setup](docs/tool-setup.md) for capability requirements and verificati
 
 ## Install in your Hermes profile
 
-Adeptory is available in the Hermes plugin catalog for Windows. It requires Hermes 0.23.1 or later and a configured model. Use the Hermes profile where you normally work.
+Adeptory 0.2.0 supports Linux and Windows with Hermes 0.23.1 or later and a configured model. Use the Hermes profile where you normally work.
 
-In Hermes Desktop, open **Capabilities > Plugins**, find Adeptory in the catalog, review its permissions and enable it. Follow any reload instruction Hermes displays.
+To install the reviewed revision currently listed in the Hermes plugin catalog, run the following command. In Hermes Desktop, find Adeptory under **Capabilities > Plugins** and follow the permission and reload prompts.
 
-In PowerShell, install and enable the catalog entry with the Hermes CLI.
-
-```powershell
+```text
 hermes plugins install adeptory --enable
 ```
 
-The catalog installs the exact revision reviewed by the Hermes maintainers. When they accept a later version, Hermes can offer that update. Read the [catalog update policy](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission#updating-your-entry) for the release process.
+To install [Adeptory 0.2.0](https://github.com/brefledev/adeptory/releases/tag/v0.2.0) directly, copy the full commit SHA from the release notes and set `ADEPTORY_RELEASE_SHA` to that value. This pins the installation to the release commit.
+
+```sh
+hermes plugins install https://github.com/brefledev/adeptory.git --ref "$ADEPTORY_RELEASE_SHA" --enable
+```
 
 ## Build your first specialist
 
