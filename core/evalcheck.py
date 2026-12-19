@@ -5,7 +5,7 @@ the sole source of response data; missing artifacts remain missing.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -216,9 +216,11 @@ def _exercise_core(api: dict[str, Any]) -> list[dict[str, Any]]:
                "relevant selection or unrelated-task omission failed", "selection_behavior")
 
         note_store = NoteStore(temp)
+        captured_at = datetime.now(timezone.utc).replace(microsecond=0)
+        expires_at = captured_at + timedelta(days=30)
         observation = Observation("asset-observation", "eval-kit", "fixture-site",
             "Two pages reference /assets/cinder-mark.png.", "fixture pages: /guild and /about",
-            "synthetic_eval", "2026-11-11T04:00:00+00:00", "2026-12-11T04:00:00+00:00",
+            "synthetic_eval", captured_at.isoformat(), expires_at.isoformat(),
             ["cinder-mark.png", "asset reference"])
         note_store.add(observation)
         resurfaced = note_store.relevant("eval-kit", "fixture-site", "Check pages referencing cinder-mark.png before deleting")
