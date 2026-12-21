@@ -4,6 +4,8 @@ import shutil
 import subprocess
 import sys
 
+from .host_config import KitError, read_settings
+
 
 def start_reply(ctx, profile_home, brief, *, session_id, session_key, platform, source):
     if ctx is None or not callable(getattr(ctx, 'inject_message', None)):
@@ -16,10 +18,14 @@ def start_reply(ctx, profile_home, brief, *, session_id, session_key, platform, 
     if send():
         return True, None
     # The SDK gates automatic gateway turns with an operator-owned setting.
-    import yaml
-    config_path = Path(profile_home) / 'config.yaml'
-    config = yaml.safe_load(config_path.read_text(encoding='utf8')) if config_path.is_file() else {}
-    entry = ((config or {}).get('plugins', {}).get('entries', {}).get('adeptory', {}))
+    try:
+        entry = read_settings(profile_home)
+    except KitError as error:
+        return False, f'{error} Your full request is saved.'
+    for key in ('plugins', 'entries', 'adeptory'):
+        entry = entry.get(key, {})
+        if not isinstance(entry, dict):
+            return False, 'Check plugins.entries.adeptory in Hermes config.yaml. Your full request is saved.'
     if entry.get('allow_gateway_injection') is True:
         return False, 'Hermes could not start the AI response. Your full request is saved.'
     local_user = (platform == 'local' and session_key and session_id
@@ -41,9 +47,12 @@ def start_reply(ctx, profile_home, brief, *, session_id, session_key, platform, 
     executable = str(sibling) if sibling.is_file() else shutil.which('hermes')
     if not executable:
         return False, 'Hermes CLI is required to save the reply permission. Your full request is saved.'
-    result = subprocess.run([executable, '-p', ctx.profile_name, 'config', 'set',
-                             'plugins.entries.adeptory.allow_gateway_injection', 'true'],
-                            capture_output=True, text=True, encoding='utf8', errors='replace', timeout=30)
+    try:
+        result = subprocess.run([executable, '-p', ctx.profile_name, 'config', 'set',
+                                 'plugins.entries.adeptory.allow_gateway_injection', 'true'],
+                                capture_output=True, text=True, encoding='utf8', errors='replace', timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, 'Check the Hermes reply permission and retry with /adeptory. Your full request is saved.'
     if result.returncode or not send():
         return False, 'Hermes could not start the AI response. Your full request is saved.'
     return True, None
