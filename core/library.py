@@ -440,12 +440,13 @@ class KnowledgeLibrary:
         if not path.exists():
             return {'matches': [], 'coverage': self.status(kit_id)}
         with self.lock:
+            state = self.state(kit_id)
             db = sqlite3.connect(path)
             try:
                 columns = [row[1] for row in db.execute('pragma table_info(knowledge)')]
                 if 'kind' not in columns:
                     db.close()
-                    self._save(kit_id, self.state(kit_id))
+                    self._save(kit_id, state)
                     db = sqlite3.connect(path)
                 match = ' OR '.join('"' + word + '"' for word in words)
                 rows = db.execute('select id,kind,snippet(knowledge,3,"[", "]","...",40) '
@@ -454,11 +455,10 @@ class KnowledgeLibrary:
                                   'bm25(knowledge,0,5,3,1,0) limit ?', (match, limit)).fetchall()
             finally:
                 db.close()
-            state = self.state(kit_id)
             matches = []
             for identity, kind, excerpt in rows:
                 if kind == 'entry':
-                    matches.append({**self.read(kit_id, identity), 'result_kind': 'entry',
+                    matches.append({**self._entry_context(state, identity), 'result_kind': 'entry',
                                     'read_parameters': {'operation': 'read', 'entry_id': identity}})
                 else:
                     source = self.source_state(state['documents'][identity])
@@ -468,10 +468,13 @@ class KnowledgeLibrary:
                                     'evidence_status': 'source-search lead; read the relevant source context and dependencies before drawing conclusions',
                                     'read_parameters': {'operation': 'document_read', 'document_id': identity}})
             return {'matches': matches,
-                    'coverage': self.status(kit_id), 'method': 'SQLite FTS5 lexical search; qualified entries first, then source leads'}
+                    'coverage': self._coverage(kit_id, state),
+                    'method': 'SQLite FTS5 lexical search; qualified entries first, then source leads'}
 
     def status(self, kit_id):
-        state = self.state(kit_id)
+        return self._coverage(kit_id, self.state(kit_id))
+
+    def _coverage(self, kit_id, state):
         return {'documents': len(state['documents']), 'entries': len(state['entries']),
                 'directory': str(self.directory(kit_id)), 'imports_directory': str(self.root / 'imports'),
                 'navigation': str(self.directory(kit_id) / '_index.md'),

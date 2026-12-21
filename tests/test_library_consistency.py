@@ -3,6 +3,7 @@ import multiprocessing
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from core.builder import Builder
 from core.kitstore import KitStore
@@ -138,6 +139,24 @@ class LibraryConsistencyTests(unittest.TestCase):
         self.assertTrue(top['dependencies_context'][0]['review_required'])
         self.assertEqual(top['dependencies_context'][0]['dependencies_context'][0]
                          ['source_states'][0]['freshness'], 'review-due')
+
+    def test_search_reads_one_manifest_for_matches_and_coverage(self):
+        self.dependency_chain(review_after='2000-01-01T00:00:00Z')
+        kit_id = self.kit.id
+        manifest = self.library.directory(kit_id) / 'manifest.json'
+        read_text = Path.read_text
+        with patch.object(Path, 'read_text', autospec=True, side_effect=read_text) as reads:
+            result = self.library.search(kit_id, 'procedure', limit=3)
+
+        self.assertEqual({item['id'] for item in result['matches']}, {'leaf', 'middle', 'top'})
+        for item in result['matches']:
+            identity = item['id']
+            self.assertEqual(item, {**self.library.read(kit_id, identity), 'result_kind': 'entry',
+                                    'read_parameters': {'operation': 'read', 'entry_id': identity}})
+            self.assertTrue(item['review_required'])
+        self.assertEqual(result['coverage'], self.library.status(kit_id))
+        self.assertEqual(result['coverage']['review_due'], ['rule'])
+        self.assertEqual(sum(call.args[0] == manifest for call in reads.call_args_list), 1)
 
 
 if __name__ == '__main__':
