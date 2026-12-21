@@ -1,0 +1,161 @@
+"""A second specialist in a chat has its own questions, delivery and evidence."""
+import json
+from types import SimpleNamespace
+import unittest
+
+from adapter_hermes.runtime import Runtime
+from core.model import KitError
+from tests import test_construction_controller as fixtures
+
+
+class BuildIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.chat = fixtures.ConstructionControllerTests()
+        self.chat.setUp()
+        self.addCleanup(self.chat.doCleanups)
+        self.session = self.chat.session
+
+    def restart(self):
+        self.chat.runtime = Runtime(self.chat.root, context=self.chat.context)
+        return self.chat.runtime.construction
+
+    def test_new_build_resets_progress_and_delivery_and_keeps_current_authorization(self):
+        first, args, result = self.chat.prepare_question()
+        runtime = self.chat.runtime
+        state = runtime._session(self.session)
+        state.update(profile_name='toy', profile_bundle={'kit_id': first}, bundle_version=1,
+                     host_refusal={'count': 1}, build_pause_reason='old refusal', finish_requested=True)
+        runtime.command('Build another specialist', session_id=self.session,
+                        source=SimpleNamespace(user_id='new-requester', is_bot=False))
+        second = self.chat.start(authorize=False)
+        self.assertEqual(runtime.construction.progress(self.session, second)['observed_tools'], [])
+        control = self.restart()
+        saved = control.read(self.session)
+        self.assertEqual(saved['build_authorization']['actor'], 'new-requester')
+        self.assertFalse(saved['finish_requested'])
+        for field in ('profile_name', 'profile_bundle', 'bundle_version', 'host_refusal',
+                      'build_pause_reason', 'native_task_signature', 'pending_build_question'):
+            self.assertNotIn(field, saved)
+        self.assertIsNone(control.tool_request('clarify', {}, session_id=self.session))
+        self.chat.complete(second)
+        plan = control.builder.plans.read(first)
+        control.builder.plans.update(second, {'questions': plan['questions'], 'tasks': [
+            task for task in plan['tasks'] if task['id'] == 'acquire']})
+        for status in ('cancelled', 'success'):
+            control.post_tool('clarify', args, result, self.session, 'old-answer', status)
+            self.assertTrue(control.read(self.session)['build_active'])
+            self.assertFalse(control.builder.plans.read(second)['questions'][0].get('resolution'))
+
+    def test_foreign_question_cannot_be_prepared_displayed_or_answered(self):
+        first, args, result = self.chat.prepare_question()
+        control = self.chat.runtime.construction
+        old = control.read(self.session)['pending_build_question']
+        second, _, _ = self.chat.prepare_question()
+        with self.assertRaises(KitError):
+            control.question(self.session, first, old['question_id'], old['choices'])
+        # Older sessions could persist a question from the previous kit.
+        self.chat.runtime._session(self.session)['pending_build_question'] = old
+        control.save(self.session)
+        control = self.restart()
+        self.assertIsNone(control.tool_request('clarify', {}, session_id=self.session))
+        self.assertEqual(control.pre_tool('clarify', args, self.session)['action'], 'block')
+        control.post_tool('clarify', args, result, self.session, 'foreign-answer', 'success')
+        self.assertFalse(control.builder.plans.read(second)['questions'][0].get('resolution'))
+
+    def test_identical_questions_accept_only_the_current_call_across_reload(self):
+        _, args, result = self.chat.prepare_question()
+        control = self.chat.runtime.construction
+        self.assertIsNone(control.pre_tool('clarify', args, self.session, 'first'))
+        second, current_args, _ = self.chat.prepare_question()
+        self.assertEqual(current_args, args)
+        self.assertIsNone(control.pre_tool('clarify', args, self.session, 'second'))
+        control = self.restart()
+        control.post_tool('clarify', args, result, self.session, 'first', 'success')
+        control.post_tool('clarify', args, {}, self.session, 'unknown', 'cancelled')
+        self.assertTrue(control.read(self.session)['build_active'])
+        self.assertFalse(control.builder.plans.read(second)['questions'][0].get('resolution'))
+        control.post_tool('clarify', args, result, self.session, 'second', 'success')
+        resolution = control.builder.plans.read(second)['questions'][0]['resolution']
+        self.assertEqual(resolution['tool_call_id'], 'second')
+
+    def test_replayed_answer_before_new_pre_hook_cannot_resolve_an_identical_question(self):
+        _, args, result = self.chat.prepare_question()
+        # Simulate a session written before question ownership was tracked.
+        self.chat.runtime._session(self.session).pop('question_owners', None)
+        self.chat.runtime.construction.save(self.session)
+        self.restart()
+        second, _, _ = self.chat.prepare_question()
+        control = self.restart()
+        control.post_tool('clarify', args, result, self.session, 'legacy', 'success')
+        self.assertFalse(control.builder.plans.read(second)['questions'][0].get('resolution'))
+        self.assertEqual(control.pre_tool('clarify', args, self.session)['action'], 'block')
+        self.assertIsNone(control.pre_tool('clarify', args, self.session, 'current'))
+        control.post_tool('clarify', args, result, self.session, 'current', 'success')
+        self.assertTrue(control.builder.plans.read(second)['questions'][0]['resolution'])
+
+        third, _, _ = self.chat.prepare_question()
+        control.post_tool('clarify', args, result, self.session, 'current', 'success')
+        self.assertFalse(control.builder.plans.read(third)['questions'][0].get('resolution'))
+
+    def test_distinct_choices_still_accept_a_legacy_callback(self):
+        _, old_args, result = self.chat.prepare_question()
+        kit, _, _ = self.chat.prepare_question()
+        control = self.chat.runtime.construction
+        choices = ['Toy A', 'Toy C']
+        call = control.question(self.session, kit, 'toy-file', choices)
+        control.post_tool('clarify', old_args, {}, self.session, status='cancelled')
+        self.assertTrue(control.read(self.session)['build_active'])
+        result['responses'][0]['choices_offered'] = choices
+        control.post_tool('clarify', call['arguments'], result, self.session, status='success')
+        self.assertEqual(control.builder.plans.read(kit)['questions'][0]['resolution']['answer'], 'Toy A')
+
+    def test_same_kit_resume_preserves_question_and_receipts(self):
+        kit, args, result = self.chat.prepare_question()
+        control = self.chat.runtime.construction
+        before = control.progress(self.session, kit)['observed_tools']
+        self.chat.runtime._session(self.session)['profile_bundle'] = {'kit_id': kit}
+        control.end_turn(session_id=self.session, interrupted=True)
+        control = self.restart()
+        control.start(self.session, kit)
+        progress = control.progress(self.session, kit)
+        self.assertEqual(progress['observed_tools'], before)
+        self.assertEqual(progress['profile_bundle'], {'kit_id': kit})
+        self.assertEqual(control.tool_request('clarify', {}, session_id=self.session)['args'], args)
+        control.post_tool('clarify', args, result, self.session, 'resumed', 'success')
+        self.assertEqual(control.builder.plans.read(kit)['questions'][0]['resolution']['answer'], 'Toy A')
+
+    def test_late_observation_stays_with_its_kit_and_current_receipt_retains_revision(self):
+        args = {'path': 'same-file'}
+        control = self.chat.runtime.construction
+
+        def start_read(call):
+            kit = self.chat.start()
+            self.chat.sync_tasks(kit)
+            self.assertIsNone(control.pre_tool('read_file', args, self.session, call))
+            return kit
+
+        first = start_read('first')
+        second = start_read('second')
+        control = self.restart()
+        control.post_tool('read_file', args, 'ambiguous', self.session)
+        control.post_tool('read_file', args, 'old', self.session, 'first', 'success')
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        self.assertFalse(control.read(self.session).get('observed_tools'))
+        control.post_tool('read_file', args, 'current', self.session, 'second', 'success')
+        records = {}
+        for path in (self.chat.root / 'build-observations').glob('*.json'):
+            receipt = json.loads(path.read_text(encoding='utf8'))
+            records[receipt['result']] = receipt
+        self.assertEqual(set(records), {'old', 'current'})
+        self.assertEqual(records['old']['kit_id'], first)
+        self.assertEqual(records['current']['kit_id'], second)
+        self.assertTrue(records['current']['package_state'])
+        control = self.restart()
+        observed, = control.progress(self.session, second)['observed_tools']
+        self.assertEqual(observed['receipt_id'], records['current']['id'])
+        self.assertEqual(control.progress(self.session, first)['observed_tools'], [])
+        evidence = {'kind': 'host-receipt', 'receipt_id': observed['receipt_id']}
+        control.validate_evidence(self.session, {'tasks': [{'evidence': [evidence]}]})
+        evidence['receipt_id'] = records['old']['id']
+        with self.assertRaisesRegex(KitError, 'another build'):
+            control.validate_evidence(self.session, {'tasks': [{'evidence': [evidence]}]})
