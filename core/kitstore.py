@@ -1,11 +1,12 @@
 """Versioned profile data with explicit adoption and inspectable exports."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import fields, MISSING
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 
 from .model import (AdoptionRecord, Claim, Kit, KitError, SCHEMA_VERSION,
@@ -194,16 +195,30 @@ class KitStore:
 
     @contextmanager
     def _lock(self):
-        path = self._path(".adeptory-write.lock")
-        try:
-            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError as exc:
-            raise KitError("another writer holds the kit store; retry after it finishes") from exc
-        try:
-            os.close(descriptor)
-            yield
-        finally:
-            path.unlink()
+        database = self._path(".adeptory-kit-writer.sqlite")
+        with closing(sqlite3.connect(database, timeout=0)) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                raise KitError("another writer holds the kit store; retry after it finishes") from exc
+
+            # Older writers create a regular file exclusively. A directory blocks
+            # them and can be reused after a crash by the next SQLite lock holder.
+            marker = self._path(".adeptory-write.lock")
+            try:
+                marker.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                if not marker.is_dir():
+                    raise KitError("another writer may hold the legacy kit store lock; "
+                                   "stop all older writers before removing .adeptory-write.lock") from exc
+                if marker.is_symlink() or any(marker.iterdir()):
+                    raise KitError("expected an empty lock directory at .adeptory-write.lock") from exc
+            try:
+                yield
+            finally:
+                marker.rmdir()
 
     @staticmethod
     def _write(path, data):
