@@ -52,6 +52,13 @@ def _register_question(state, prepared):
     return call
 
 
+def _needs_call_id(state, key):
+    ended = state.get('ended_invocations', {})
+    return bool(ended.get(key)) or any(
+        item['invocation_key'] == key and (item.get('ambiguous') or (key in ended and item.get('tool_call_id')))
+        for item in state.get('pending_observations', ()))
+
+
 class Construction:
     def __init__(self, root, builder, state):
         self.root, self.builder, self.state = root, builder, state
@@ -66,8 +73,10 @@ class Construction:
         if isinstance(state.get('ended_invocations'), list):
             # Older snapshots saved the keys but not the number of missing results.
             state['ended_invocations'] = dict.fromkeys(state['ended_invocations'], 1)
-        if 'question_owners' not in state and _current_question(state):
-            _register_question(state, state['pending_build_question'])
+        # A legacy session can still hold the preceding kit's question after a switch.
+        old = state.get('pending_build_question')
+        if 'question_owners' not in state and isinstance(old, dict) and {'kit_id', 'question', 'choices'} <= old.keys():
+            _register_question(state, old)
         return state
 
     def save(self, session_id):
@@ -162,10 +171,8 @@ class Construction:
             if tool_call_id and any(item.get('tool_call_id') == tool_call_id for item in pending):
                 return None
             key = invocation_key(tool_name, args)
-            ended = state.get('ended_invocations', {})
-            if not tool_call_id and key in ended and (ended[key] or any(
-                    item.get('tool_call_id') and item['invocation_key'] == key for item in pending)):
-                return {'action': 'block', 'message': 'An earlier turn still has an unanswered call with '
+            if not tool_call_id and _needs_call_id(state, key):
+                return {'action': 'block', 'message': 'An earlier call is still unresolved with '
                         'these arguments. Use distinct arguments or a host with paired tool call IDs.'}
             kit = self.builder.store.load(state['building_id'])
             package_state = {'version': kit.version,
@@ -215,6 +222,9 @@ class Construction:
                       and item['tool'] == tool_name), None)
         if match is None:
             key = invocation_key(tool_name, args)
+            # A retry blocked above never ran. Its callback cannot retire an older call.
+            if status == 'blocked' and not tool_call_id and _needs_call_id(state, key):
+                return
             # Never guess which result arrived first. An unanswered anonymous
             # call excludes another anonymous invocation until its result arrives.
             ended = state.get('ended_invocations', {})

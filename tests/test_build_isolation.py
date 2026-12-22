@@ -97,6 +97,25 @@ class BuildIsolationTests(unittest.TestCase):
         control.post_tool('clarify', args, result, self.session, 'current', 'success')
         self.assertFalse(control.builder.plans.read(third)['questions'][0].get('resolution'))
 
+    def test_legacy_session_switched_before_upgrade_keeps_the_previous_question_owner(self):
+        _, args, result = self.chat.prepare_question()
+        old = self.chat.runtime.construction.read(self.session)['pending_build_question']
+        second, _, _ = self.chat.prepare_question()
+        # Older releases saved the previous kit's question alongside the new kit ID.
+        state = self.chat.runtime._session(self.session)
+        state.pop('question_owners')
+        state['pending_build_question'] = old
+        self.chat.runtime.construction.save(self.session)
+        control = self.restart()
+        self.assertIsNone(control.tool_request('clarify', {}, session_id=self.session))
+        control.question(self.session, second, old['question_id'], old['choices'])
+        control.post_tool('clarify', args, result, self.session, 'late', 'success')
+        self.assertFalse(control.builder.plans.read(second)['questions'][0].get('resolution'))
+        self.assertIsNone(control.pre_tool('clarify', args, self.session, 'current'))
+        control.post_tool('clarify', args, result, self.session, 'current', 'success')
+        resolution = control.builder.plans.read(second)['questions'][0]['resolution']
+        self.assertEqual(resolution['tool_call_id'], 'current')
+
     def test_distinct_choices_still_accept_a_legacy_callback(self):
         _, old_args, result = self.chat.prepare_question()
         kit, _, _ = self.chat.prepare_question()
@@ -152,6 +171,26 @@ class BuildIsolationTests(unittest.TestCase):
         self.assertEqual(record['package_state']['version'], control.builder.store.load(second).version)
         self.assertEqual(record['package_state']['library_fingerprint'], control.builder.library.fingerprint(second))
         self.assertEqual(control.read(self.session)['pending_observations'], [])
+
+    def test_lost_callback_without_turn_end_gives_retry_guidance_after_restart(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        second = self.start_read()
+        self.chat.runtime.construction.post_tool('read_file', args, 'ambiguous', self.session)
+        control = self.restart()
+        retry = control.pre_tool('read_file', args, self.session)
+        self.assertIsNotNone(retry)
+        self.assertEqual(retry['action'], 'block')
+        self.assertIn('distinct arguments', retry['message'])
+        control.post_tool('read_file', args, 'blocked', self.session, status='blocked')
+        self.assertEqual(len(control.read(self.session)['pending_observations']), 1)
+        self.assertIsNone(control.pre_tool('read_file', args, self.session, 'retry'))
+        control.post_tool('read_file', args, 'fresh', self.session, 'retry', 'success')
+        control.post_tool('read_file', args, 'late', self.session, status='success')
+        self.assertEqual(control.read(self.session)['pending_observations'], [])
+        observed, = control.progress(self.session, second)['observed_tools']
+        path = self.chat.root / 'build-observations' / (observed['receipt_id'] + '.json')
+        self.assertEqual(json.loads(path.read_text())['result'], 'fresh')
 
     def test_an_unpaired_result_cannot_claim_a_prior_kits_unfinished_read(self):
         args = {'path': 'same-file'}
