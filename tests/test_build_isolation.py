@@ -124,18 +124,68 @@ class BuildIsolationTests(unittest.TestCase):
         control.post_tool('clarify', args, result, self.session, 'resumed', 'success')
         self.assertEqual(control.builder.plans.read(kit)['questions'][0]['resolution']['answer'], 'Toy A')
 
+    def start_read(self, call=None):
+        kit = self.chat.start()
+        self.chat.sync_tasks(kit)
+        self.assertIsNone(self.chat.runtime.construction.pre_tool(
+            'read_file', {'path': 'same-file'}, self.session, call))
+        return kit
+
+    def test_ambiguous_reads_drain_across_restart_and_the_next_read_has_evidence(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        second = self.start_read()
+        control = self.chat.runtime.construction
+        for remaining in (1, 0):
+            control.post_tool('read_file', args, 'ambiguous', self.session, status='success')
+            self.assertEqual(len(control.read(self.session)['pending_observations']), remaining)
+            self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+            control = self.restart()
+        self.assertFalse(list((self.chat.root / 'build-observations').glob('*.json')))
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        control.post_tool('read_file', args, 'fresh', self.session, status='success')
+        observed, = control.progress(self.session, second)['observed_tools']
+        receipt = self.chat.root / 'build-observations' / (observed['receipt_id'] + '.json')
+        record = json.loads(receipt.read_text())
+        self.assertEqual(record['kit_id'], second)
+        self.assertEqual(record['result'], 'fresh')
+        self.assertEqual(record['package_state']['version'], control.builder.store.load(second).version)
+        self.assertEqual(record['package_state']['library_fingerprint'], control.builder.library.fingerprint(second))
+        self.assertEqual(control.read(self.session)['pending_observations'], [])
+
+    def test_an_unpaired_result_cannot_claim_a_prior_kits_unfinished_read(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        second = self.chat.start()
+        control = self.restart()
+        control.post_tool('read_file', args, 'unpaired', self.session, status='success')
+        self.assertEqual(control.read(self.session)['pending_observations'], [])
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        self.assertFalse(list((self.chat.root / 'build-observations').glob('*.json')))
+
+    def test_mixed_calls_keep_identified_pending_until_the_matching_callback(self):
+        args = {'path': 'same-file'}
+        first = self.start_read('known')
+        second = self.start_read()
+        control = self.restart()
+        control.post_tool('read_file', args, 'anonymous', self.session, status='success')
+        pending, = control.read(self.session)['pending_observations']
+        self.assertEqual(pending['tool_call_id'], 'known')
+        control.post_tool('read_file', args, 'unpaired', self.session, status='success')
+        self.assertEqual(control.read(self.session)['pending_observations'], [pending])
+        control.post_tool('read_file', args, 'late', self.session, 'known', 'success')
+        self.assertEqual(control.read(self.session)['pending_observations'], [])
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        path, = (self.chat.root / 'build-observations').glob('*.json')
+        record = json.loads(path.read_text())
+        self.assertEqual((record['kit_id'], record['result']), (first, 'late'))
+
     def test_late_observation_stays_with_its_kit_and_current_receipt_retains_revision(self):
         args = {'path': 'same-file'}
         control = self.chat.runtime.construction
 
-        def start_read(call):
-            kit = self.chat.start()
-            self.chat.sync_tasks(kit)
-            self.assertIsNone(control.pre_tool('read_file', args, self.session, call))
-            return kit
-
-        first = start_read('first')
-        second = start_read('second')
+        first = self.start_read('first')
+        second = self.start_read('second')
         control = self.restart()
         control.post_tool('read_file', args, 'ambiguous', self.session)
         control.post_tool('read_file', args, 'old', self.session, 'first', 'success')

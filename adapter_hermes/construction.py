@@ -208,10 +208,19 @@ class Construction:
             candidates = [index for index, item in enumerate(pending)
                           if item['invocation_key'] == key
                           and (not tool_call_id or not item.get('tool_call_id'))]
+            if any(pending[i]['kit_id'] != state.get('building_id') or pending[i].get('ambiguous')
+                   for i in candidates):
+                # Arguments alone cannot identify a call across builds. Drop one
+                # anonymous result and remember the ambiguity until its peers
+                # finish, even after a restart. Exact IDs still match above.
+                anonymous = next((i for i in candidates if not pending[i].get('tool_call_id')), None)
+                for i in candidates:
+                    pending[i]['ambiguous'] = True
+                if anonymous is not None:
+                    pending.pop(anonymous)
+                self.save(session_id)
+                return
             if len(candidates) > 1:
-                if len({pending[index]['kit_id'] for index in candidates}) > 1:
-                    # An ambiguous callback cannot consume either kit's identified call.
-                    return
                 for index in candidates:
                     pending[index]['package_state'] = None
             match = candidates[0] if candidates else None
