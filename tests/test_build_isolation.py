@@ -163,7 +163,7 @@ class BuildIsolationTests(unittest.TestCase):
         self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
         self.assertFalse(list((self.chat.root / 'build-observations').glob('*.json')))
 
-    def test_interruption_releases_abandoned_reads_for_the_next_specialist(self):
+    def test_interrupted_calls_allow_paired_reads_and_release_the_key_after_drain(self):
         args = {'path': 'same-file'}
         first = self.start_read()
         control = self.chat.runtime.construction
@@ -175,14 +175,92 @@ class BuildIsolationTests(unittest.TestCase):
         # A post without a new pre-hook cannot supply evidence to the new kit.
         control.post_tool('read_file', args, 'stray', self.session, status='success')
         self.assertFalse(list((self.chat.root / 'build-observations').glob('*.json')))
-        for result in ('new', 'again'):
-            self.assertIsNone(control.pre_tool('read_file', args, self.session))
-            control.post_tool('read_file', args, result, self.session, status='success')
+        # The remaining old call might also return without an ID.
+        self.assertEqual(control.pre_tool('read_file', args, self.session)['action'], 'block')
+        self.assertIsNone(control.pre_tool('read_file', args, self.session, 'current'))
+        control.post_tool('read_file', args, 'new', self.session, 'current', 'success')
         control.post_tool('read_file', args, 'late', self.session, 'known', 'success')
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        control.post_tool('read_file', args, 'again', self.session, status='success')
         records = [json.loads(p.read_text()) for p in (self.chat.root / 'build-observations').glob('*.json')]
         self.assertEqual({r['result']: r['kit_id'] for r in records},
                          {'new': second, 'again': second, 'late': first})
         self.assertEqual(control.read(self.session)['pending_observations'], [])
+
+    def test_interrupted_anonymous_read_requires_distinct_arguments_until_it_returns(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        self.chat.runtime.construction.end_turn(self.session, interrupted=True)
+        control = self.restart()
+        second = self.chat.start()
+        self.chat.sync_tasks(second)
+        blocked = control.pre_tool('read_file', args, self.session)
+        self.assertEqual(blocked['action'], 'block')
+        self.assertIn('call ID', blocked['message'])
+        control.post_tool('read_file', args, 'blocked', self.session, status='blocked')
+        control.end_turn(self.session, interrupted=True)
+        control = self.restart()
+        control.start(self.session, second)
+        self.chat.sync_tasks(second)
+        different = dict(args, offset=1)
+        self.assertIsNone(control.pre_tool('read_file', different, self.session))
+        control.post_tool('read_file', different, 'alternate', self.session, status='success')
+        self.assertEqual(control.pre_tool('read_file', args, self.session)['action'], 'block')
+        control.post_tool('read_file', args, 'stale', self.session, status='success')
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        control.post_tool('read_file', args, 'fresh', self.session, status='success')
+        records = [json.loads(p.read_text()) for p in (self.chat.root / 'build-observations').glob('*.json')]
+        self.assertCountEqual([(r['kit_id'], r['result']) for r in records],
+                              [(second, 'alternate'), (second, 'fresh')])
+        self.assertEqual(control.read(self.session)['pending_observations'], [])
+
+    def test_old_ended_key_snapshot_requires_one_late_result_or_a_paired_retry(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        control = self.chat.runtime.construction
+        control.end_turn(self.session, interrupted=True)
+        state = self.chat.runtime._session(self.session)
+        state['ended_invocations'] = list(state['ended_invocations'])
+        control.save(self.session)
+        control = self.restart()
+        second = self.start_read('new')
+        control.post_tool('read_file', args, 'late', self.session, status='success')
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        control.post_tool('read_file', args, 'fresh', self.session, 'new', 'success')
+        self.assertEqual(len(control.progress(self.session, second)['observed_tools']), 1)
+
+    def test_late_anonymous_results_cannot_claim_a_new_call_in_either_order(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        control = self.chat.runtime.construction
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        control.end_turn(self.session, interrupted=True)
+        control = self.restart()
+        second = self.start_read('fresh')
+        control.post_tool('read_file', args, 'stale-before', self.session, status='success')
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        control.post_tool('read_file', args, 'fresh', self.session, 'fresh', 'success')
+        self.assertEqual(control.pre_tool('read_file', args, self.session)['action'], 'block')
+        control.post_tool('read_file', args, 'stale-after', self.session, status='success')
+        path, = (self.chat.root / 'build-observations').glob('*.json')
+        record = json.loads(path.read_text())
+        self.assertEqual((record['kit_id'], record['result']), (second, 'fresh'))
+        self.assertEqual(record['package_state']['version'], control.builder.store.load(second).version)
+        self.assertEqual(control.read(self.session)['pending_observations'], [])
+
+    def test_missing_post_id_cannot_make_the_next_late_result_look_identified(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        control = self.chat.runtime.construction
+        control.end_turn(self.session, interrupted=True)
+        second = self.start_read('current')
+        for result in ('current without ID', 'stale'):
+            control.post_tool('read_file', args, result, self.session, status='success')
+            self.assertEqual(control.pre_tool('read_file', args, self.session)['action'], 'block')
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        self.assertFalse(list((self.chat.root / 'build-observations').glob('*.json')))
+        control.post_tool('read_file', args, 'paired', self.session, 'current', 'success')
+        self.assertEqual(len(control.progress(self.session, second)['observed_tools']), 1)
 
     def test_mixed_calls_keep_identified_pending_until_the_matching_callback(self):
         args = {'path': 'same-file'}

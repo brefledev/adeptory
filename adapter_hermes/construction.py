@@ -63,6 +63,9 @@ class Construction:
     def read(self, session_id):
         path = self._path(session_id)
         state = json.loads(path.read_text(encoding='utf8')) if path.is_file() else {}
+        if isinstance(state.get('ended_invocations'), list):
+            # Older snapshots saved the keys but not the number of missing results.
+            state['ended_invocations'] = dict.fromkeys(state['ended_invocations'], 1)
         if 'question_owners' not in state and _current_question(state):
             _register_question(state, state['pending_build_question'])
         return state
@@ -158,6 +161,12 @@ class Construction:
             pending = state.setdefault('pending_observations', [])
             if tool_call_id and any(item.get('tool_call_id') == tool_call_id for item in pending):
                 return None
+            key = invocation_key(tool_name, args)
+            ended = state.get('ended_invocations', {})
+            if not tool_call_id and key in ended and (ended[key] or any(
+                    item.get('tool_call_id') and item['invocation_key'] == key for item in pending)):
+                return {'action': 'block', 'message': 'An earlier turn still has an unanswered call with '
+                        'these arguments. Use distinct arguments or a host with paired tool call IDs.'}
             kit = self.builder.store.load(state['building_id'])
             package_state = {'version': kit.version,
                              'library_fingerprint': self.builder.library.fingerprint(kit.id)}
@@ -170,7 +179,7 @@ class Construction:
                 except KitError as exc:
                     return {'action': 'block', 'message': 'Refresh the generated specialist before its native check: ' + str(exc)}
                 native_state = {'name': target, **package_state}
-            pending.append({'tool': tool_name, 'invocation_key': invocation_key(tool_name, args),
+            pending.append({'tool': tool_name, 'invocation_key': key,
                             'tool_call_id': tool_call_id, 'kit_id': kit.id,
                             'package_state': package_state, 'native_profile_state': native_state,
                             'invoked_at': datetime.now(timezone.utc).isoformat()})
@@ -206,10 +215,20 @@ class Construction:
                       and item['tool'] == tool_name), None)
         if match is None:
             key = invocation_key(tool_name, args)
+            # Never guess which result arrived first. An unanswered anonymous
+            # call excludes another anonymous invocation until its result arrives.
+            ended = state.get('ended_invocations', {})
+            if ended.get(key):
+                if status != 'blocked':
+                    ended[key] -= 1
+                    self.save(session_id)
+                return
+            # Once interrupted, identified calls for this key need both IDs.
+            # An unlabelled callback could be the fresh result or a late one.
             candidates = [index for index, item in enumerate(pending)
-                          if item['invocation_key'] == key and not item.get('ended')
-                          and (not tool_call_id or not item.get('tool_call_id'))]
-            if not candidates and key in state.get('ended_invocations', ()):
+                          if item['invocation_key'] == key and (not item.get('tool_call_id')
+                              or (not tool_call_id and key not in ended))]
+            if not candidates and key in ended:
                 return
             if any(pending[i]['kit_id'] != state.get('building_id') or pending[i].get('ambiguous')
                    for i in candidates):
@@ -344,11 +363,15 @@ class Construction:
             return
         pending = state.get('pending_observations', [])
         if pending:
-            # The host closed this turn. Later turns need a fresh pre-hook for
-            # the same arguments. Keep exact IDs for delayed callbacks only.
-            state['ended_invocations'] = sorted({item['invocation_key'] for item in pending})
-            state['pending_observations'] = [dict(item, ended=True) for item in pending
-                                             if item.get('tool_call_id')]
+            # Count outstanding anonymous callbacks across turns. A zero count
+            # still guards against post-only evidence and missing return IDs.
+            ended = state.setdefault('ended_invocations', {})
+            for item in pending:
+                key = item['invocation_key']
+                ended.setdefault(key, 0)
+                if not item.get('tool_call_id'):
+                    ended[key] += 1
+            state['pending_observations'] = [item for item in pending if item.get('tool_call_id')]
         if state.get('build_active'):
             state.update(build_active=False, build_paused=True)
             state['build_turn'] = None
