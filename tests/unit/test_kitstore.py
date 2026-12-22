@@ -2,12 +2,21 @@ import copy
 from contextlib import redirect_stdout
 import io
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import tempfile
 import unittest
 
 from core.kitstore import KitStore, kit_from_dict, validate_kit
 from core.model import Kit, KitError, AdoptionRecord
+
+
+def exit_while_locked(root, ready, release):
+    with KitStore(root)._lock():
+        ready.set()
+        if release.wait(15):
+            os._exit(19)
 
 
 class KitStoreTests(unittest.TestCase):
@@ -21,6 +30,102 @@ class KitStoreTests(unittest.TestCase):
     def test_round_trip_and_listing(self):
         self.assertEqual(self.store.load("example"), self.kit)
         self.assertEqual([kit.id for kit in self.store.list()], ["example"])
+
+    def test_live_writer_excludes_changes_until_abrupt_exit(self):
+        context = multiprocessing.get_context("spawn")
+        ready, release = context.Event(), context.Event()
+        writer = context.Process(target=exit_while_locked, args=(self.store.root, ready, release))
+        revision = copy.deepcopy(self.kit)
+        revision.goal = "Revised goal"
+        writer.start()
+        try:
+            self.assertTrue(ready.wait(15))
+            with self.assertRaisesRegex(KitError, "another writer"):
+                self.store.save(revision)
+            with self.assertRaisesRegex(KitError, "another writer"):
+                self.store.adopt("example", origin="verified-user-command", actor="test-user")
+            self.assertEqual(self.store.load("example"), self.kit)
+        finally:
+            release.set()
+            writer.join(15)
+            if writer.is_alive():
+                writer.terminate()
+                writer.join(5)
+        self.assertEqual(writer.exitcode, 19)
+
+        reopened = KitStore(self.store.root)
+        self.assertEqual(reopened.save(revision).version, 2)
+        adopted = reopened.adopt("example", origin="verified-user-command", actor="test-user")
+        self.assertEqual(adopted.adoption.version, 2)
+        self.assertEqual(reopened.load("example"), adopted)
+
+    def test_unusable_writer_database_returns_a_build_gap_and_preserves_the_kit(self):
+        from adapter_hermes.runtime import Runtime
+
+        database = self.store.root / ".adeptory-kit-writer.sqlite"
+        database.unlink()
+        database.mkdir()
+        for problem in ("directory", "corrupt"):
+            with self.subTest(problem=problem):
+                if problem == "corrupt":
+                    database.rmdir()
+                    database.write_bytes(b"invalid database")
+                with self.assertRaisesRegex(KitError, "kit store writer lock"):
+                    self.store.adopt("example", origin="verified-user-command", actor="test-user")
+                result = json.loads(Runtime(self.store.root).tool(
+                    "adeptory_build", {"operation": "start", "goal": "Review grants",
+                                      "subject": "Charity"}, session_id=problem))
+                self.assertEqual(result["status"], "gap")
+                self.assertIn("kit store writer lock", result["error"])
+                self.assertEqual(self.store.list(), [self.kit])
+        self.assertEqual(database.read_bytes(), b"invalid database")
+        database.unlink()
+        self.assertEqual(self.store.save(self.kit), self.kit)
+
+    def test_redirected_lock_paths_are_rejected_even_inside_the_store(self):
+        for name, is_directory in ((".adeptory-write.lock", True),
+                                   (".adeptory-kit-writer.sqlite", False)):
+            with self.subTest(name=name):
+                path = self.store.root / name
+                target = self.store.root / ("other" + name)
+                if is_directory:
+                    target.mkdir()
+                else:
+                    path.rename(target)
+                try:
+                    path.symlink_to(target, target_is_directory=is_directory)
+                except OSError as error:
+                    self.skipTest(str(error))
+                with self.assertRaisesRegex(KitError, "redirect"):
+                    self.store.save(self.kit)
+                self.assertTrue(path.is_symlink())
+                self.assertTrue(target.exists())
+                path.unlink()
+
+    def test_legacy_lock_excludes_writers_in_both_directions(self):
+        marker = self.store.root / ".adeptory-write.lock"
+        marker.touch(exist_ok=False)
+        with self.assertRaisesRegex(KitError, "another writer"):
+            self.store.save(self.kit)
+        self.assertTrue(marker.is_file())
+        marker.unlink()
+        with self.store._lock():
+            # Windows denies file creation on a directory with PermissionError.
+            with self.assertRaises((FileExistsError, PermissionError)):
+                marker.touch(exist_ok=False)
+        self.assertFalse(marker.exists())
+
+    def test_unexpected_lock_contents_stop_the_write_before_a_revision(self):
+        marker = self.store.root / ".adeptory-write.lock"
+        marker.mkdir()
+        unexpected = marker / "unexpected"
+        unexpected.touch()
+        revision = copy.deepcopy(self.kit)
+        revision.goal = "Revised goal"
+        with self.assertRaisesRegex(KitError, "empty lock directory"):
+            self.store.save(revision)
+        self.assertEqual(self.store.load("example"), self.kit)
+        self.assertTrue(unexpected.exists())
 
     def test_export_validates_directory_yaml_and_json_through_cli(self):
         from core.cli import main
