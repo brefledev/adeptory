@@ -44,9 +44,15 @@ def encoded(value):
 def _resume_requested(message):
     # A stray keyword (for example, a job resume) must never force a tool call.
     text = ' '.join(str(message).lower().split())
-    request = r'(?:adeptory[,\s]+)?(?:(?:can|could|would) you )?(?:please )?(?:resume|continue)'
-    target = r'(?:with |building )?(?:(?:the|this|my|our) )?(?:adeptory )?(?:specialist(?: build)?|build|construction)'
-    return re.fullmatch(request + rf'(?: (?:{target}|building|where we left off))?(?:,? please)?[.?!]*', text) is not None
+    request = (r'(?:(?:ok(?:ay)?|yes),? )?(?:adeptory[,\s]+)?'
+               r'(?:(?:can|could|would) you )?(?:please )?(?:resume|continue)')
+    target = (r'(?:with |building )?(?:(?:the|this|my|our) )?(?:adeptory )?'
+              r'(?:specialist(?: build)?|build|construction)')
+    named = r'building (?:my|our|the|this) (?:[\w-]+ ){1,4}specialist'
+    location = r'(?:from )?where we left off'
+    # Allow follow-up instructions only after an explicit build target.
+    build = rf'(?:{target}|{named})(?: {location})?(?:,? and .+)?'
+    return re.fullmatch(rf'{request}(?: (?:{build}|building|{location}))?(?:,? please)?[.?!]*', text) is not None
 
 
 class Runtime:
@@ -118,8 +124,7 @@ class Runtime:
                 saved = self._request_session_path(session_id)
                 request = json.loads(saved.read_text(encoding='utf8')) if saved.is_file() else None
                 saved_state = self.construction.read(session_id)
-                if (saved_state.get('building_id') and saved_state.get('build_active')
-                        and saved_state.get('build_turn') is not None):
+                if saved_state.get('build_active') and saved_state.get('build_turn') is not None:
                     # A restored turn cannot continue after the runtime that owned it exited.
                     saved_state.update(build_active=False, build_paused=True, build_turn=None)
                 self.sessions[session_id] = {**saved_state, **({'guided': True, 'build_request': request}
@@ -649,14 +654,14 @@ class Runtime:
         if not session_id:
             return None
         state = self._session(session_id)
-        if user_message and not state.get('build_authorization'):
-            state['build_authorization'] = {'actor': 'session:' + session_id,
-                                            'request': str(user_message), 'origin': 'host-user-request'}
         if state.get('build_paused') and _resume_requested(user_message):
             state.update(build_active=True, build_paused=False, build_turn=None)
             if state.get('building_id'):
                 state['guided'] = True
             self.construction.save(session_id)
+        if user_message and not state.get('build_paused') and not state.get('build_authorization'):
+            state['build_authorization'] = {'actor': 'session:' + session_id,
+                                            'request': str(user_message), 'origin': 'host-user-request'}
         if self.starter_id and not state.get('kit_id'):
             starter = self.store.load(self.starter_id)
             if is_adopted(starter):
@@ -706,7 +711,10 @@ class Runtime:
                         'retain actual verification evidence, and update capability records with adeptory_propose. '
                         'The installed reference is available for ordinary research and interpretation. '
                         'Start a new construction workflow only when the user requests a build or update.'}
-            if state.get('guided') and not state.get('build_paused'):
+            if state.get('build_paused'):
+                return {'context': 'The specialist build is paused. Handle the current request normally. '
+                                   'If the user wants to continue, suggest saying "resume the build".'}
+            if state.get('guided'):
                 progress = self.construction.progress(session_id, state['building_id']) if state.get('building_id') else None
                 return {'context': guide + ('\nCurrent construction progress: ' + encoded(progress) if progress else '')}
             return {'context': ('Adeptory is available for requests to build a specialist or professional assistant. '
