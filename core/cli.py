@@ -63,13 +63,22 @@ def _export(data, kit_id, destination):
         raise ValueError("library export requires a local library directory without redirects")
     if not directory.exists() and "library_fingerprint" not in kit.scope:
         return store.export(kit.id, destination)
-    if not (directory / "manifest.json").is_file():
-        raise ValueError(f"missing library manifest for {kit.id}")
+    if not directory.is_dir():
+        raise ValueError(f"missing library directory for {kit.id}")
 
     if (root / ".adeptory-writer.sqlite").is_symlink():
         raise ValueError("library writer lock must stay inside the library")
     library = KnowledgeLibrary(root)
     with library.lock:
+        if not (directory / "manifest.json").is_file():
+            # A lookup writes these two derived files even for a standalone kit.
+            roadmap = {"capability-roadmap.json", "capability-roadmap.md"}
+            if ("library_fingerprint" not in kit.scope
+                    and {p.name for p in directory.iterdir()} == roadmap
+                    and all((directory / name).is_file() and not (directory / name).is_symlink()
+                            for name in roadmap)):
+                return store.export(kit.id, destination)
+            raise ValueError(f"missing library manifest for {kit.id}")
         try:
             _check_library(library, kit)
         except KeyError as error:

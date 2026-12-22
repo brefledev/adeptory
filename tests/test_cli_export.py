@@ -88,6 +88,33 @@ class CliExportTests(unittest.TestCase):
         self.assertFalse((self.output / 'library').exists())
         self.assertFalse((store.root / 'library').exists())
 
+    def test_lookup_roadmap_alone_keeps_a_kit_only_export_portable(self):
+        from adapter_hermes.runtime import Runtime
+
+        store = KitStore(self.data)
+        kit = store.save(Kit('example', 'Review grants', 'Charity'))
+        self.export(store, kit.id, self.root / 'before')
+        result = json.loads(Runtime(self.data).tool(
+            'adeptory_lookup', {'kit_id': kit.id}, session_id='example'))
+        self.assertNotIn('error', result)
+        directory = self.profile / 'library' / kit.id
+        self.assertEqual({p.name for p in directory.iterdir()},
+                         {'capability-roadmap.json', 'capability-roadmap.md'})
+        self.export(store, kit.id)
+        self.assertFalse((self.output / 'library').exists())
+        self.assertFalse((directory / 'manifest.json').exists())
+        (directory / 'sources').mkdir()
+        self.export(store, kit.id, self.root / 'partial', success=False)
+
+    def test_roadmap_alone_cannot_replace_a_bound_library(self):
+        builder, kit_id = self.build()
+        directory = builder.library.directory(kit_id)
+        saved = directory.rename(self.root / 'saved')
+        directory.mkdir()
+        for name in ('capability-roadmap.json', 'capability-roadmap.md'):
+            (saved / name).rename(directory / name)
+        self.export(builder.store, kit_id, success=False)
+
     def test_profile_rejects_destinations_in_library_before_copy(self):
         builder, kit_id = self.build(profile=True)
         root = builder.library.root
