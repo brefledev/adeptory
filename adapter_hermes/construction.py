@@ -16,16 +16,65 @@ except ImportError:
     from core.model import KitError
 
 
+KIT_FIELDS = ('pending_build_question', 'observed_tools', 'profile_name', 'profile_bundle',
+              'bundle_version', 'host_refusal', 'build_pause_reason')
 FIELDS = ('building_id', 'build_active', 'build_turn', 'build_paused', 'build_authorization',
-          'native_task_signature', 'finish_requested', 'pending_build_question', 'observed_tools',
-          'profile_name', 'profile_bundle', 'bundle_version', 'host_refusal', 'build_pause_reason',
-          'pending_observations')
+          'native_task_signature', 'finish_requested', 'pending_observations', 'question_owners',
+          'ended_invocations') + KIT_FIELDS
+
+
+def _current_question(state):
+    prepared = state.get('pending_build_question')
+    if prepared and prepared.get('kit_id') == state.get('building_id'):
+        return prepared
+
+
+def _current_observations(state):
+    # A late result still produces a receipt for the kit that invoked the tool.
+    kit_id = state.get('building_id')
+    return [item for item in state.get('observed_tools', []) if item.get('kit_id', kit_id) == kit_id]
 
 
 def invocation_key(tool_name, args):
     value = json.dumps({'tool': tool_name, 'args': args}, sort_keys=True,
                        ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(value.encode('utf8')).hexdigest()
+
+
+def _register_question(state, prepared):
+    # A post-only answer is unambiguous while just one kit has asked this question.
+    call = clarify_args(prepared['question'], prepared['choices'])
+    key = invocation_key('clarify', call)
+    owners = state.setdefault('question_owners', {})
+    if owners.setdefault(key, prepared['kit_id']) != prepared['kit_id']:
+        owners[key] = None
+        prepared['requires_call_id'] = True
+    return call
+
+
+def _needs_call_id(state, key):
+    ended = state.get('ended_invocations', {})
+    if ended.get(key):
+        return True
+    for item in state.get('pending_observations', ()):
+        if item['invocation_key'] != key:
+            continue
+        # Retrying a still-ambiguous read would lose the new revision too.
+        if item.get('ambiguous') or item.get('package_state') is None or key in ended:
+            return True
+    return False
+
+
+def _retire_observations(state):
+    # A zero count still guards against post-only evidence and missing return IDs.
+    ended = state.setdefault('ended_invocations', {})
+    pending = state.get('pending_observations', [])
+    for item in pending:
+        key = item['invocation_key']
+        ended.setdefault(key, 0)
+        if not item.get('tool_call_id'):
+            ended[key] += 1
+    state['pending_observations'] = [item for item in pending if item.get('tool_call_id')]
 
 
 class Construction:
@@ -38,14 +87,29 @@ class Construction:
 
     def read(self, session_id):
         path = self._path(session_id)
-        return json.loads(path.read_text(encoding='utf8')) if path.is_file() else {}
+        state = json.loads(path.read_text(encoding='utf8')) if path.is_file() else {}
+        if isinstance(state.get('ended_invocations'), list):
+            # Older snapshots saved the keys but not the number of missing results.
+            state['ended_invocations'] = dict.fromkeys(state['ended_invocations'], 1)
+        # A legacy session can still hold the preceding kit's question after a switch.
+        old = state.get('pending_build_question')
+        if 'question_owners' not in state and isinstance(old, dict) and {'kit_id', 'question', 'choices'} <= old.keys():
+            _register_question(state, old)
+        return state
 
     def save(self, session_id):
         state = self.state(session_id) if session_id else {}
-        atomic_json(self._path(session_id), {k: state[k] for k in FIELDS if k in state})
+        saved = {k: state[k] for k in FIELDS if k in state}
+        if 'observed_tools' in saved:
+            saved['observed_tools'] = _current_observations(state)
+        atomic_json(self._path(session_id), saved)
 
     def start(self, session_id, kit_id):
         state = self.state(session_id)
+        # Runtime has already assigned building_id. Pending calls retain their own kit IDs.
+        if self.read(session_id).get('building_id') != kit_id:
+            for key in KIT_FIELDS:
+                state.pop(key, None)
         state.update(building_id=kit_id, build_active=True, build_paused=False,
                      build_turn=state.get('current_turn'), finish_requested=False)
         state.pop('native_task_signature', None)
@@ -55,10 +119,12 @@ class Construction:
         progress = self.builder.plans.progress(kit_id)
         items = task_items(progress)
         state = self.state(session_id) if session_id else {}
+        if state.get('building_id') != kit_id:
+            state = {}
         return {**progress, 'native_tasks': {'todos': items, 'merge': True},
                 'sync_tasks': state.get('native_task_signature') != items,
                 'profile_name': state.get('profile_name'), 'profile_bundle': state.get('profile_bundle'),
-                'observed_tools': state.get('observed_tools', [])[-8:]}
+                'observed_tools': _current_observations(state)[-8:]}
 
     def llm_request(self, request, session_id=None, turn_id=None, provider='', api_mode='', **kwargs):
         if not session_id:
@@ -84,7 +150,7 @@ class Construction:
         if not state.get('build_active') or not state.get('building_id'):
             return None
         if tool_name == 'clarify':
-            prepared = state.get('pending_build_question')
+            prepared = _current_question(state)
             if prepared:
                 return {'args': clarify_args(prepared['question'], prepared['choices']),
                         'source': 'adeptory', 'reason': 'Ask the saved blocking question with native controls.'}
@@ -96,6 +162,23 @@ class Construction:
     def pre_tool(self, tool_name, args, session_id, tool_call_id=None):
         state = self.state(session_id)
         if not state.get('build_active') or not state.get('building_id'):
+            # Unrelated work can run during a pause, including after a crash
+            # without an end-of-turn hook. Wait for both results in either order.
+            pending = state.get('pending_observations', ())
+            ended = state.get('ended_invocations', {})
+            if pending or ended:
+                key = invocation_key(tool_name, args)
+                if tool_call_id and any(item.get('tool_call_id') == tool_call_id for item in pending):
+                    return None
+                if ended.get(key) or any(item['invocation_key'] == key for item in pending):
+                    _retire_observations(state)
+                    if tool_call_id:
+                        state['pending_observations'].append({
+                            'tool': tool_name, 'invocation_key': key, 'tool_call_id': tool_call_id,
+                            'kit_id': None})
+                    else:
+                        state['ended_invocations'][key] += 1
+                    self.save(session_id)
             return None
         progress = self.progress(session_id, state['building_id'])
         allowed = {'todo_list', 'tool_describe', 'tool_search'}
@@ -104,18 +187,28 @@ class Construction:
         if progress['sync_tasks'] and tool_name not in allowed:
             return {'action': 'block', 'message': 'Update the native Tasks panel first: call todo_list '
                     'with the native_tasks returned by adeptory_build progress. Then continue building.'}
-        if tool_name == 'clarify' and not state.get('pending_build_question'):
-            task = progress.get('next_executable_task')
-            return {'action': 'block', 'message': ('Continue independent construction: ' + task['description'])
-                    if task else 'Prepare the genuinely blocking question with adeptory_build question first.'}
-        if tool_name == 'clarify' and state.get('pending_build_question'):
-            prepared = state['pending_build_question']
+        if tool_name == 'clarify':
+            prepared = _current_question(state)
+            if not prepared:
+                task = progress.get('next_executable_task')
+                return {'action': 'block', 'message': ('Continue independent construction: ' + task['description'])
+                        if task else 'Prepare the genuinely blocking question with adeptory_build question first.'}
             if args != clarify_args(prepared['question'], prepared['choices']):
                 return {'action': 'block', 'message': 'Ask the saved blocking question with its prepared native clarify arguments.'}
+            if prepared.get('requires_call_id') and not tool_call_id:
+                return {'action': 'block', 'message': 'This question was used for another specialist. '
+                        'Use distinct wording or a host that supplies a tool call ID.'}
+            if tool_call_id:
+                prepared['tool_call_id'] = tool_call_id
+                self.save(session_id)
         if tool_name not in {'todo_list', 'clarify', 'adeptory_build', 'tool_describe', 'tool_search'}:
             pending = state.setdefault('pending_observations', [])
             if tool_call_id and any(item.get('tool_call_id') == tool_call_id for item in pending):
                 return None
+            key = invocation_key(tool_name, args)
+            if not tool_call_id and _needs_call_id(state, key):
+                return {'action': 'block', 'message': 'An earlier call is still unresolved with '
+                        'these arguments. Use distinct arguments or a host with paired tool call IDs.'}
             kit = self.builder.store.load(state['building_id'])
             package_state = {'version': kit.version,
                              'library_fingerprint': self.builder.library.fingerprint(kit.id)}
@@ -128,7 +221,7 @@ class Construction:
                 except KitError as exc:
                     return {'action': 'block', 'message': 'Refresh the generated specialist before its native check: ' + str(exc)}
                 native_state = {'name': target, **package_state}
-            pending.append({'tool': tool_name, 'invocation_key': invocation_key(tool_name, args),
+            pending.append({'tool': tool_name, 'invocation_key': key,
                             'tool_call_id': tool_call_id, 'kit_id': kit.id,
                             'package_state': package_state, 'native_profile_state': native_state,
                             'invoked_at': datetime.now(timezone.utc).isoformat()})
@@ -136,6 +229,9 @@ class Construction:
         return None
 
     def question(self, session_id, kit_id, question_id, choices):
+        state = self.state(session_id)
+        if state.get('building_id') != kit_id:
+            raise KitError('prepare a question for the current build')
         progress = self.progress(session_id, kit_id)
         if progress.get('next_executable_task'):
             raise KitError('Continue independent construction before asking a blocking question: '
@@ -147,8 +243,8 @@ class Construction:
         prepared = {'kit_id': kit_id, 'version': kit.version,
                     'fingerprint': self.builder.library.fingerprint(kit_id),
                     'question_id': question_id, 'question': question['question'], 'choices': choices}
-        call = clarify_args(prepared['question'], choices)
-        self.state(session_id)['pending_build_question'] = prepared
+        call = _register_question(state, prepared)
+        state['pending_build_question'] = prepared
         self.save(session_id)
         return {'tool': 'clarify', 'arguments': call, 'why': question['why']}
 
@@ -159,11 +255,36 @@ class Construction:
         match = next((index for index, item in enumerate(pending)
                       if tool_call_id and item.get('tool_call_id') == tool_call_id
                       and item['tool'] == tool_name), None)
-        if match is None:
+        # A blocked attempt may have stopped before registration. Only an
+        # exact call ID can retire a pending operation in that case.
+        if match is None and status != 'blocked':
             key = invocation_key(tool_name, args)
+            # Never guess which result arrived first. An unanswered anonymous
+            # call excludes another anonymous invocation until its result arrives.
+            ended = state.get('ended_invocations', {})
+            if ended.get(key):
+                ended[key] -= 1
+                self.save(session_id)
+                return
+            # Once interrupted, identified calls for this key need both IDs.
+            # An unlabelled callback could be the fresh result or a late one.
             candidates = [index for index, item in enumerate(pending)
-                          if item['invocation_key'] == key
-                          and (not tool_call_id or not item.get('tool_call_id'))]
+                          if item['invocation_key'] == key and (not item.get('tool_call_id')
+                              or (not tool_call_id and key not in ended))]
+            if not candidates and key in ended:
+                return
+            if any(pending[i]['kit_id'] != state.get('building_id') or pending[i].get('ambiguous')
+                   for i in candidates):
+                # Arguments alone cannot identify a call across builds. Drop one
+                # anonymous result and remember the ambiguity until its peers
+                # finish, even after a restart. Exact IDs still match above.
+                anonymous = next((i for i in candidates if not pending[i].get('tool_call_id')), None)
+                for i in candidates:
+                    pending[i]['ambiguous'] = True
+                if anonymous is not None:
+                    pending.pop(anonymous)
+                self.save(session_id)
+                return
             if len(candidates) > 1:
                 for index in candidates:
                     pending[index]['package_state'] = None
@@ -171,6 +292,8 @@ class Construction:
         if match is not None:
             captured = pending.pop(match)
             self.save(session_id)
+            if captured['kit_id'] is None:
+                return  # This call started outside the build.
         if not state.get('build_active'):
             return
         try:
@@ -205,12 +328,20 @@ class Construction:
             self.save(session_id)
             return
         if tool_name == 'clarify':
-            if status in {'failed', 'error', 'blocked', 'cancelled', 'interrupted'}:
-                state.update(build_active=False, build_paused=True)
-                self.save(session_id)
-                return
-            prepared = state.get('pending_build_question')
+            prepared = _current_question(state)
             if prepared:
+                expected = prepared.get('tool_call_id')
+                if expected and tool_call_id:
+                    if expected != tool_call_id:
+                        return
+                else:
+                    owners = state.get('question_owners', {})
+                    if prepared.get('requires_call_id') or owners.get(invocation_key('clarify', args), kit_id) != kit_id:
+                        return
+                if status in {'failed', 'error', 'blocked', 'cancelled', 'interrupted'}:
+                    state.update(build_active=False, build_paused=True)
+                    self.save(session_id)
+                    return
                 kit = self.builder.store.load(kit_id)
                 answer = submitted_answer(args, value, prepared['question'], prepared['choices'])
                 current_question = next((q for q in self.builder.plans.read(kit_id)['questions']
@@ -236,6 +367,8 @@ class Construction:
             return
         if tool_name in {'adeptory_build', 'tool_describe', 'tool_search'}:
             return
+        if status == 'blocked' and captured is None:
+            return
         ident = uuid.uuid4().hex
         receipt = {'id': ident, 'kit_id': captured['kit_id'] if captured else kit_id,
                    'session_id': session_id, 'tool': tool_name,
@@ -245,8 +378,8 @@ class Construction:
                    'invoked_at': captured['invoked_at'] if captured else None,
                    'observed_at': datetime.now(timezone.utc).isoformat()}
         atomic_json(self.root / 'build-observations' / (ident + '.json'), receipt)
-        state.setdefault('observed_tools', []).append({'receipt_id': ident, 'tool': tool_name,
-                                                      'observed_at': receipt['observed_at']})
+        state.setdefault('observed_tools', []).append({'receipt_id': ident, 'kit_id': receipt['kit_id'],
+                                                      'tool': tool_name, 'observed_at': receipt['observed_at']})
         self.save(session_id)
 
     def validate_evidence(self, session_id, data):
@@ -275,7 +408,12 @@ class Construction:
         state = self.state(session_id)
         if turn_id and state.get('build_turn') not in (None, turn_id):
             return
+        pending = state.get('pending_observations', [])
+        if pending:
+            _retire_observations(state)
         if state.get('build_active'):
             state.update(build_active=False, build_paused=True)
             state['build_turn'] = None
-            self.save(session_id)
+        elif not pending:
+            return
+        self.save(session_id)
