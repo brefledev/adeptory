@@ -19,7 +19,8 @@ except ImportError:
 KIT_FIELDS = ('pending_build_question', 'observed_tools', 'profile_name', 'profile_bundle',
               'bundle_version', 'host_refusal', 'build_pause_reason')
 FIELDS = ('building_id', 'build_active', 'build_turn', 'build_paused', 'build_authorization',
-          'native_task_signature', 'finish_requested', 'pending_observations', 'question_owners') + KIT_FIELDS
+          'native_task_signature', 'finish_requested', 'pending_observations', 'question_owners',
+          'ended_invocations') + KIT_FIELDS
 
 
 def _current_question(state):
@@ -206,8 +207,10 @@ class Construction:
         if match is None:
             key = invocation_key(tool_name, args)
             candidates = [index for index, item in enumerate(pending)
-                          if item['invocation_key'] == key
+                          if item['invocation_key'] == key and not item.get('ended')
                           and (not tool_call_id or not item.get('tool_call_id'))]
+            if not candidates and key in state.get('ended_invocations', ()):
+                return
             if any(pending[i]['kit_id'] != state.get('building_id') or pending[i].get('ambiguous')
                    for i in candidates):
                 # Arguments alone cannot identify a call across builds. Drop one
@@ -339,7 +342,16 @@ class Construction:
         state = self.state(session_id)
         if turn_id and state.get('build_turn') not in (None, turn_id):
             return
+        pending = state.get('pending_observations', [])
+        if pending:
+            # The host closed this turn. Later turns need a fresh pre-hook for
+            # the same arguments. Keep exact IDs for delayed callbacks only.
+            state['ended_invocations'] = sorted({item['invocation_key'] for item in pending})
+            state['pending_observations'] = [dict(item, ended=True) for item in pending
+                                             if item.get('tool_call_id')]
         if state.get('build_active'):
             state.update(build_active=False, build_paused=True)
             state['build_turn'] = None
-            self.save(session_id)
+        elif not pending:
+            return
+        self.save(session_id)
