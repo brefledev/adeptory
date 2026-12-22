@@ -59,6 +59,49 @@ class KitStoreTests(unittest.TestCase):
         self.assertEqual(adopted.adoption.version, 2)
         self.assertEqual(reopened.load("example"), adopted)
 
+    def test_unusable_writer_database_returns_a_build_gap_and_preserves_the_kit(self):
+        from adapter_hermes.runtime import Runtime
+
+        database = self.store.root / ".adeptory-kit-writer.sqlite"
+        database.unlink()
+        database.mkdir()
+        for problem in ("directory", "corrupt"):
+            with self.subTest(problem=problem):
+                if problem == "corrupt":
+                    database.rmdir()
+                    database.write_bytes(b"invalid database")
+                with self.assertRaisesRegex(KitError, "kit store writer lock"):
+                    self.store.adopt("example", origin="verified-user-command", actor="test-user")
+                result = json.loads(Runtime(self.store.root).tool(
+                    "adeptory_build", {"operation": "start", "goal": "Review grants",
+                                      "subject": "Charity"}, session_id=problem))
+                self.assertEqual(result["status"], "gap")
+                self.assertIn("kit store writer lock", result["error"])
+                self.assertEqual(self.store.list(), [self.kit])
+        self.assertEqual(database.read_bytes(), b"invalid database")
+        database.unlink()
+        self.assertEqual(self.store.save(self.kit), self.kit)
+
+    def test_redirected_lock_paths_are_rejected_even_inside_the_store(self):
+        for name, is_directory in ((".adeptory-write.lock", True),
+                                   (".adeptory-kit-writer.sqlite", False)):
+            with self.subTest(name=name):
+                path = self.store.root / name
+                target = self.store.root / ("other" + name)
+                if is_directory:
+                    target.mkdir()
+                else:
+                    path.rename(target)
+                try:
+                    path.symlink_to(target, target_is_directory=is_directory)
+                except OSError as error:
+                    self.skipTest(str(error))
+                with self.assertRaisesRegex(KitError, "redirect"):
+                    self.store.save(self.kit)
+                self.assertTrue(path.is_symlink())
+                self.assertTrue(target.exists())
+                path.unlink()
+
     def test_legacy_lock_excludes_writers_in_both_directions(self):
         marker = self.store.root / ".adeptory-write.lock"
         marker.touch(exist_ok=False)
