@@ -8,6 +8,7 @@ import sys
 import uuid
 from unittest.mock import patch
 
+from adapter_hermes.profile_bundle import prepare
 from adapter_hermes.runtime import Runtime
 from core.library import KnowledgeLibrary
 from core.model import KitError, ToolCapability
@@ -136,6 +137,27 @@ class ProfileLibraryTests(unittest.TestCase):
         exported = KnowledgeLibrary(destination / 'library')
         self.assertEqual(exported.search(self.kit, 'connection')['matches'][0]['id'], 'response-triage')
         self.assertIn('profile-owned library', (destination / 'runtime' / 'SOUL.md').read_text(encoding='utf8'))
+
+    def test_empty_host_settings_use_bundle_defaults(self):
+        import yaml
+        for settings in ('', '# local settings only\n'):
+            with self.subTest(settings=settings):
+                (self.profile / 'config.yaml').write_text(settings, encoding='utf8')
+                bundle = prepare(self.runtime.store, self.runtime.library, self.kit, 'example-specialist')
+                config = Path(bundle['directory']) / 'config.yaml'
+                self.assertEqual(yaml.safe_load(config.read_text(encoding='utf8')), {
+                    'plugins': {'enabled': ['adeptory']},
+                    'platform_toolsets': {'cli': ['hermes-cli', 'adeptory']}})
+
+    def test_invalid_host_settings_fail_before_export_without_disclosing_values(self):
+        for settings, override in (('secret: [private-value', None), ('[]', None), ('false', None),
+                                   ('null', None), ('{}', ['private-value'])):
+            with self.subTest(settings=settings):
+                (self.profile / 'config.yaml').write_text(settings, encoding='utf8')
+                with self.assertRaisesRegex(KitError, 'config.yaml') as error:
+                    prepare(self.runtime.store, self.runtime.library, self.kit, 'example-specialist', override)
+                self.assertNotIn('private-value', str(error.exception))
+                self.assertFalse((self.runtime.library.root / '_profile-bundles').exists())
 
     def test_native_distribution_contains_own_library_and_proposed_starter(self):
         self.document()

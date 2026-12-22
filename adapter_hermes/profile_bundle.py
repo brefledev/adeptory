@@ -7,6 +7,8 @@ import subprocess
 import sys
 import uuid
 
+from .host_config import read_settings
+
 try:
     from ..core.model import KitError, valid_id
 except ImportError:
@@ -121,6 +123,7 @@ def prepare(store, library, kit_id, profile_name, host_settings=None):
     import yaml
     profile_name = valid_id(profile_name)
     kit = store.load(kit_id)
+    host_settings = read_settings(library.root.parent, host_settings)
     destination = library.root / '_profile-bundles' / (profile_name + '-' + uuid.uuid4().hex[:8])
     store.export(kit_id, destination)
     shutil.copy2(destination / 'runtime' / 'SOUL.md', destination / 'SOUL.md')
@@ -149,9 +152,6 @@ def prepare(store, library, kit_id, profile_name, host_settings=None):
         (target / 'starter-authority.json').write_text(json.dumps(authority, ensure_ascii=False, indent=2), encoding='utf8')
     if (destination / 'library').exists():
         shutil.copytree(destination / 'library', target / 'starter-library')
-    if host_settings is None:
-        host_path = library.root.parent / 'config.yaml'
-        host_settings = yaml.safe_load(host_path.read_text(encoding='utf8')) if host_path.exists() else {}
     config = {'plugins': {'enabled': ['adeptory']},
               'platform_toolsets': {'cli': ['hermes-cli', 'adeptory']}}
     if type(host_settings.get('_config_version')) is int:

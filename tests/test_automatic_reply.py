@@ -1,5 +1,6 @@
 """User-submitted requests start one host turn; setup preserves the original brief."""
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -63,3 +64,44 @@ class AutomaticReplyTests(unittest.TestCase):
         self.assertIn('Automatic replies remain off', output)
         self.assertEqual(runtime._session('chat')['build_request']['goal'], 'my full brief')
         self.assertNotIn('starting your specialist', output)
+
+    def test_permission_command_failure_pauses_and_saved_request_retries_once(self):
+        for failure in (subprocess.TimeoutExpired('hermes', 30), OSError('private detail')):
+            with self.subTest(failure=type(failure).__name__):
+                ctx = SimpleNamespace(inject_message=Mock(side_effect=[False, True]),
+                                      ask_choice=Mock(return_value='allow'), profile_name='example')
+                with patch('adapter_hermes.conversation.shutil.which', return_value='hermes'), patch(
+                        'adapter_hermes.conversation.subprocess.run', side_effect=failure) as run:
+                    output = Runtime(self.home, context=ctx).command('Build my full brief', **self.args)
+                    restarted = Runtime(self.home, context=ctx)
+                    state = restarted._session('chat')
+                    self.assertFalse(state['build_active'])
+                    self.assertTrue(state['build_paused'])
+                    self.assertEqual(state['build_request']['goal'], 'my full brief')
+                    self.assertNotEqual(state['build_request'].get('status'), 'queued')
+                    self.assertIn('request is saved', output)
+                    self.assertNotIn('private detail', output)
+                    ctx.inject_message.assert_called_once()
+                    self.assertIn('starting your specialist', restarted.command('', **self.args))
+                    Runtime(self.home, context=ctx).command('', **self.args)
+                    self.assertEqual(ctx.inject_message.call_count, 2)
+                    self.assertEqual(ctx.inject_message.call_args_list[0], ctx.inject_message.call_args_list[1])
+                    ctx.ask_choice.assert_called_once()
+                    run.assert_called_once()
+
+    def test_invalid_reply_settings_pause_without_prompting_or_resending(self):
+        for settings in ('plugins: null', 'plugins: {entries: []}',
+                         'plugins: {entries: {adeptory: false}}', 'secret: [private-value'):
+            with self.subTest(settings=settings), patch('adapter_hermes.conversation.subprocess.run') as run:
+                (self.home / 'config.yaml').write_text(settings, encoding='utf8')
+                ctx = SimpleNamespace(inject_message=Mock(return_value=False), ask_choice=Mock(return_value='allow'))
+                output = Runtime(self.home, context=ctx).command('Build my full brief', **self.args)
+                state = Runtime(self.home)._session('chat')
+                self.assertFalse(state['build_active'])
+                self.assertTrue(state['build_paused'])
+                self.assertIn('config.yaml', output)
+                self.assertIn('request is saved', output)
+                self.assertNotIn('private-value', output)
+                ctx.inject_message.assert_called_once()
+                ctx.ask_choice.assert_not_called()
+                run.assert_not_called()
