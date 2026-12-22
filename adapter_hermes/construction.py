@@ -54,9 +54,27 @@ def _register_question(state, prepared):
 
 def _needs_call_id(state, key):
     ended = state.get('ended_invocations', {})
-    return bool(ended.get(key)) or any(
-        item['invocation_key'] == key and (item.get('ambiguous') or (key in ended and item.get('tool_call_id')))
-        for item in state.get('pending_observations', ()))
+    if ended.get(key):
+        return True
+    for item in state.get('pending_observations', ()):
+        if item['invocation_key'] != key:
+            continue
+        # Retrying a still-ambiguous read would lose the new revision too.
+        if item.get('ambiguous') or item.get('package_state') is None or key in ended:
+            return True
+    return False
+
+
+def _retire_observations(state):
+    # A zero count still guards against post-only evidence and missing return IDs.
+    ended = state.setdefault('ended_invocations', {})
+    pending = state.get('pending_observations', [])
+    for item in pending:
+        key = item['invocation_key']
+        ended.setdefault(key, 0)
+        if not item.get('tool_call_id'):
+            ended[key] += 1
+    state['pending_observations'] = [item for item in pending if item.get('tool_call_id')]
 
 
 class Construction:
@@ -144,6 +162,23 @@ class Construction:
     def pre_tool(self, tool_name, args, session_id, tool_call_id=None):
         state = self.state(session_id)
         if not state.get('build_active') or not state.get('building_id'):
+            # Unrelated work can run during a pause, including after a crash
+            # without an end-of-turn hook. Wait for both results in either order.
+            pending = state.get('pending_observations', ())
+            ended = state.get('ended_invocations', {})
+            if pending or ended:
+                key = invocation_key(tool_name, args)
+                if tool_call_id and any(item.get('tool_call_id') == tool_call_id for item in pending):
+                    return None
+                if ended.get(key) or any(item['invocation_key'] == key for item in pending):
+                    _retire_observations(state)
+                    if tool_call_id:
+                        state['pending_observations'].append({
+                            'tool': tool_name, 'invocation_key': key, 'tool_call_id': tool_call_id,
+                            'kit_id': None})
+                    else:
+                        state['ended_invocations'][key] += 1
+                    self.save(session_id)
             return None
         progress = self.progress(session_id, state['building_id'])
         allowed = {'todo_list', 'tool_describe', 'tool_search'}
@@ -220,18 +255,16 @@ class Construction:
         match = next((index for index, item in enumerate(pending)
                       if tool_call_id and item.get('tool_call_id') == tool_call_id
                       and item['tool'] == tool_name), None)
-        if match is None:
+        # A blocked attempt may have stopped before registration. Only an
+        # exact call ID can retire a pending operation in that case.
+        if match is None and status != 'blocked':
             key = invocation_key(tool_name, args)
-            # A retry blocked above never ran. Its callback cannot retire an older call.
-            if status == 'blocked' and not tool_call_id and _needs_call_id(state, key):
-                return
             # Never guess which result arrived first. An unanswered anonymous
             # call excludes another anonymous invocation until its result arrives.
             ended = state.get('ended_invocations', {})
             if ended.get(key):
-                if status != 'blocked':
-                    ended[key] -= 1
-                    self.save(session_id)
+                ended[key] -= 1
+                self.save(session_id)
                 return
             # Once interrupted, identified calls for this key need both IDs.
             # An unlabelled callback could be the fresh result or a late one.
@@ -259,6 +292,8 @@ class Construction:
         if match is not None:
             captured = pending.pop(match)
             self.save(session_id)
+            if captured['kit_id'] is None:
+                return  # This call started outside the build.
         if not state.get('build_active'):
             return
         try:
@@ -332,6 +367,8 @@ class Construction:
             return
         if tool_name in {'adeptory_build', 'tool_describe', 'tool_search'}:
             return
+        if status == 'blocked' and captured is None:
+            return
         ident = uuid.uuid4().hex
         receipt = {'id': ident, 'kit_id': captured['kit_id'] if captured else kit_id,
                    'session_id': session_id, 'tool': tool_name,
@@ -373,15 +410,7 @@ class Construction:
             return
         pending = state.get('pending_observations', [])
         if pending:
-            # Count outstanding anonymous callbacks across turns. A zero count
-            # still guards against post-only evidence and missing return IDs.
-            ended = state.setdefault('ended_invocations', {})
-            for item in pending:
-                key = item['invocation_key']
-                ended.setdefault(key, 0)
-                if not item.get('tool_call_id'):
-                    ended[key] += 1
-            state['pending_observations'] = [item for item in pending if item.get('tool_call_id')]
+            _retire_observations(state)
         if state.get('build_active'):
             state.update(build_active=False, build_paused=True)
             state['build_turn'] = None

@@ -2,6 +2,7 @@
 import json
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from adapter_hermes.runtime import Runtime
 from core.model import KitError
@@ -149,6 +150,139 @@ class BuildIsolationTests(unittest.TestCase):
         self.assertIsNone(self.chat.runtime.construction.pre_tool(
             'read_file', {'path': 'same-file'}, self.session, call))
         return kit
+
+    def test_blocked_before_task_sync_cannot_release_another_kits_read(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        second = self.chat.start()
+        control = self.chat.runtime.construction
+        pending = control.read(self.session)['pending_observations']
+        for call in (None, 'blocked-id'):
+            with self.subTest(call=call):
+                block = control.pre_tool('read_file', args, self.session, call)
+                self.assertIn('todo_list', block['message'])
+                control.post_tool('read_file', args, block, self.session, call, 'blocked')
+                self.assertEqual(control.read(self.session)['pending_observations'], pending)
+        self.chat.sync_tasks(second)
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        for result in ('stale', 'new'):
+            control.post_tool('read_file', args, result, self.session, status='success')
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        control.post_tool('read_file', args, 'fresh', self.session, status='success')
+        path, = (self.chat.root / 'build-observations').glob('*.json')
+        record = json.loads(path.read_text())
+        self.assertEqual((record['kit_id'], record['result']), (second, 'fresh'))
+        self.assertEqual(record['package_state']['version'], control.builder.store.load(second).version)
+
+    def test_blocked_call_with_unmatched_id_preserves_ambiguous_result(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        second = self.start_read()
+        control = self.chat.runtime.construction
+        control.post_tool('read_file', args, 'first result', self.session, status='success')
+        control.start(self.session, second)
+        block = control.pre_tool('read_file', args, self.session, 'blocked-retry')
+        self.assertIn('todo_list', block['message'])
+        control.post_tool('read_file', args, block, self.session, 'blocked-retry', 'blocked')
+        control = self.restart()
+        self.chat.sync_tasks(second)
+        retry = control.pre_tool('read_file', args, self.session)
+        self.assertIsNotNone(retry)
+        self.assertIn('distinct arguments', retry['message'])
+        control.post_tool('read_file', args, 'remaining result', self.session, status='success')
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+
+    def test_only_a_matching_blocked_call_can_retire_an_identified_read(self):
+        args = {'path': 'same-file'}
+        kit = self.start_read('original')
+        control = self.chat.runtime.construction
+        control.post_tool('read_file', args, 'refused', self.session, status='blocked')
+        pending = control.read(self.session)['pending_observations']
+        self.assertEqual([item['tool_call_id'] for item in pending], ['original'])
+        control.post_tool('read_file', args, 'refused', self.session, 'original', 'blocked')
+        self.assertEqual(control.read(self.session)['pending_observations'], [])
+        item, = control.progress(self.session, kit)['observed_tools']
+        with self.assertRaisesRegex(KitError, 'failed tool'):
+            control.validate_evidence(self.session, {'tasks': [{'evidence': [
+                {'kind': 'host-receipt', 'receipt_id': item['receipt_id']}]}]})
+
+    def test_native_block_preserves_the_revision_of_the_original_call(self):
+        kit = self.chat.start()
+        self.chat.sync_tasks(kit)
+        control = self.chat.runtime.construction
+        args = {'command': 'hermes -p toy chat -q "Check the toy CSV."'}
+        self.assertIsNone(control.pre_tool('terminal', args, self.session))
+        original = control.builder.store.load(kit)
+        version = original.version
+        original.goal += ' Check another field.'
+        self.assertGreater(control.builder.store.save(original).version, version)
+        self.chat.runtime._session(self.session)['profile_name'] = 'toy'
+        with patch('adapter_hermes.construction.installed', side_effect=KitError('old profile')):
+            block = control.pre_tool('terminal', args, self.session)
+        self.assertIn('Refresh', block['message'])
+        control.post_tool('terminal', args, block, self.session, status='blocked')
+        control.post_tool('terminal', args, 'old', self.session, status='success')
+        path, = (self.chat.root / 'build-observations').glob('*.json')
+        self.assertEqual(json.loads(path.read_text())['package_state']['version'], version)
+
+    def test_refused_clarify_still_pauses_its_own_build(self):
+        _, args, _ = self.chat.prepare_question()
+        control = self.chat.runtime.construction
+        self.assertIsNone(control.pre_tool('clarify', args, self.session, 'question'))
+        control.post_tool('clarify', args, {}, self.session, 'question', 'blocked')
+        self.assertTrue(control.read(self.session)['build_paused'])
+
+    def test_paused_turn_identified_call_stays_outside_the_resumed_build(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        control = self.chat.runtime.construction
+        control.end_turn(self.session, interrupted=True)
+        self.assertIsNone(control.pre_tool('read_file', args, self.session, 'unrelated'))
+        control.post_tool('read_file', args, 'late', self.session, status='success')
+        control = self.restart()
+        second = self.start_read('current')
+        control.post_tool('read_file', args, 'unrelated', self.session, 'unrelated', 'success')
+        control.post_tool('read_file', args, 'fresh', self.session, 'current', 'success')
+        item, = control.progress(self.session, second)['observed_tools']
+        path = self.chat.root / 'build-observations' / (item['receipt_id'] + '.json')
+        self.assertEqual(json.loads(path.read_text())['result'], 'fresh')
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+
+    def test_same_kit_retry_with_unresolved_revision_gives_guidance(self):
+        args = {'path': 'same-file'}
+        kit = self.start_read()
+        control = self.restart()
+        control.start(self.session, kit)
+        self.chat.sync_tasks(kit)
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        control.post_tool('read_file', args, 'ambiguous', self.session, status='success')
+        retry = control.pre_tool('read_file', args, self.session)
+        self.assertIsNotNone(retry)
+        self.assertIn('distinct arguments', retry['message'])
+        control.post_tool('read_file', args, 'late', self.session, status='success')
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+
+    def test_paused_turn_read_cannot_release_an_interrupted_read(self):
+        args = {'path': 'same-file'}
+        self.start_read()
+        control = self.chat.runtime.construction
+        control.end_turn(self.session, interrupted=True)
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        control.post_tool('read_file', args, 'unrelated', self.session, status='success')
+        control = self.restart()
+        second = self.chat.start()
+        self.chat.sync_tasks(second)
+        retry = control.pre_tool('read_file', args, self.session)
+        self.assertIsNotNone(retry)
+        self.assertIn('distinct arguments', retry['message'])
+        control.post_tool('read_file', args, 'late', self.session, status='success')
+        self.assertEqual(control.progress(self.session, second)['observed_tools'], [])
+        self.assertIsNone(control.pre_tool('read_file', args, self.session))
+        control.post_tool('read_file', args, 'fresh', self.session, status='success')
+        path, = (self.chat.root / 'build-observations').glob('*.json')
+        self.assertEqual(json.loads(path.read_text())['result'], 'fresh')
 
     def test_ambiguous_reads_drain_across_restart_and_the_next_read_has_evidence(self):
         args = {'path': 'same-file'}
