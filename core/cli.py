@@ -1,9 +1,91 @@
 """Portable validation, export and evaluation commands."""
 import argparse
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 import sys
+
+
+def _check_library(library, kit):
+    from .model import valid_id
+
+    directory = library.directory(kit.id)
+    # KitStore refreshes the roadmap before its own copy-time path checks.
+    for path in directory.rglob("*"):
+        if path.is_symlink() or path.resolve() != path:
+            raise ValueError("library export contains a redirected path")
+    for name in ("_index.md", "index.sqlite"):
+        if not (directory / name).is_file():
+            raise ValueError(f"missing library file for {kit.id}: {name}")
+
+    state = library.state(kit.id)
+    if not isinstance(state, dict) or state.get("kit_id") != kit.id or state.get("schema_version") != 1:
+        raise ValueError(f"invalid library manifest for {kit.id}")
+    for field in ("documents", "entries"):
+        records = state.get(field)
+        if not isinstance(records, dict) or any(
+                not isinstance(item, dict) or item.get("id") != valid_id(key) for key, item in records.items()):
+            raise ValueError(f"invalid library {field} for {kit.id}")
+    if "library_fingerprint" in kit.scope or state["documents"] or state["entries"]:
+        if kit.scope.get("library_fingerprint") != library.fingerprint(kit.id):
+            raise ValueError(f"library content differs from kit {kit.id}")
+    elif state.get("goal") != kit.goal or state.get("subject") != kit.subject:
+        raise ValueError(f"library belongs to a different specialist: {kit.id}")
+
+    # The fingerprint covers the manifest. Verify the original files one at a time.
+    for document in state["documents"].values():
+        library._original(kit.id, document)
+    for entry in state["entries"].values():
+        folder = {"procedure": "procedures", "example": "examples"}.get(entry["kind"], "references")
+        if not (directory / folder / (entry["id"] + ".md")).is_file():
+            raise ValueError(f"missing library entry: {entry['id']}")
+
+
+def _export(data, kit_id, destination):
+    from .kitstore import KitStore
+    from .library import KnowledgeLibrary
+
+    if not (data / "kits").is_dir():
+        raise ValueError(f"missing kit store: {data}")
+    store = KitStore(data)
+    kit = store.load(kit_id)
+    home = store.root
+    if home.parts[-2:] == ("plugin-data", "adeptory"):
+        home = home.parent.parent
+    root = home / "library"
+    target = destination.resolve()
+    if target.is_relative_to(root) or root.is_relative_to(target):
+        raise ValueError("export destination must be separate from the source library")
+
+    directory = root / kit.id
+    if root.resolve() != root or directory.resolve() != directory:
+        raise ValueError("library export requires a local library directory without redirects")
+    if not directory.exists() and "library_fingerprint" not in kit.scope:
+        return store.export(kit.id, destination)
+    if not directory.is_dir():
+        raise ValueError(f"missing library directory for {kit.id}")
+
+    if (root / ".adeptory-writer.sqlite").is_symlink():
+        raise ValueError("library writer lock must stay inside the library")
+    library = KnowledgeLibrary(root)
+    with library.lock:
+        if not (directory / "manifest.json").is_file():
+            # A lookup writes these two derived files even for a standalone kit.
+            roadmap = {"capability-roadmap.json", "capability-roadmap.md"}
+            if ("library_fingerprint" not in kit.scope
+                    and {p.name for p in directory.iterdir()} == roadmap
+                    and all((directory / name).is_file() and not (directory / name).is_symlink()
+                            for name in roadmap)):
+                return store.export(kit.id, destination)
+            raise ValueError(f"missing library manifest for {kit.id}")
+        try:
+            _check_library(library, kit)
+        except KeyError as error:
+            raise ValueError(f"missing library field: {error}") from error
+        store.library = library
+        return store.export(kit.id, destination)
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="adeptory")
@@ -39,8 +121,7 @@ def main(argv=None):
             gaps = validate_kit(kit)
             result = {"kit_id": kit.id, "version": kit.version, "adoption": kit.adoption.status, "gaps": gaps}
         elif args.command == "export":
-            from .kitstore import KitStore
-            result = {"export": str(KitStore(Path(args.data)).export(args.kit, Path(args.destination)))}
+            result = {"export": str(_export(Path(args.data), args.kit, Path(args.destination)))}
         else:
             if args.run_live:
                 if args.mechanics_only or not args.profile_root or not args.kit_id or not args.runner:
@@ -64,7 +145,7 @@ def main(argv=None):
                 Path(args.output).write_text(json.dumps(result, indent=2), encoding="utf-8")
         print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
         return 0
-    except (ValueError, OSError, TypeError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, TypeError, sqlite3.Error, subprocess.CalledProcessError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 2
 
