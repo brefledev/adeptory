@@ -223,6 +223,106 @@ class ConstructionControllerTests(unittest.TestCase):
         self.assertEqual(restarted.construction.progress(self.session, kit_id)['next_executable_task']['id'], 'discover')
         self.context.inject_message.assert_not_called()
 
+    def test_explicit_resume_restores_conversational_build_guidance_after_restart(self):
+        request = 'Please use Adeptory to build a specialist for synthetic records.'
+        self.runtime.pre_llm_call(self.session, user_message=request)
+        kit_id = self.start(authorize=False)
+        saved_progress = self.runtime.construction.progress(self.session, kit_id)
+        authorization = self.runtime._session(self.session)['build_authorization']
+        self.runtime.construction.end_turn(session_id=self.session, interrupted=True)
+
+        restarted = Runtime(self.root, context=self.context)
+        state = restarted._session(self.session)
+        self.assertNotIn('build_request', state)
+        unrelated = restarted.pre_llm_call(self.session, user_message='Tell me a joke.')
+        self.assertNotIn('Current construction progress:', unrelated['context'])
+        self.assertTrue(state['build_paused'])
+        self.assertFalse(state['build_active'])
+        other_chat = restarted.pre_llm_call('another-chat', user_message='continue')
+        self.assertNotIn('Current construction progress:', other_chat['context'])
+
+        resumed = restarted.pre_llm_call(self.session, user_message='continue')['context']
+        self.assertTrue(state['build_active'])
+        self.assertFalse(state['build_paused'])
+        self.assertEqual(state['build_authorization'], authorization)
+        self.assertIn('Adeptory user experience:', resumed)
+        guide, separator, progress = resumed.partition('\nCurrent construction progress: ')
+        self.assertTrue(separator, guide)
+        self.assertEqual(json.loads(progress), saved_progress)
+        self.context.inject_message.assert_not_called()
+
+    def test_restart_releases_stale_turn_until_conversational_build_resumes(self):
+        self.start()
+        self.assertEqual(self.llm(turn='old-turn')['request']['tool_choice'], 'required')
+        # Recreate the runtime without the end-turn callback to simulate an abrupt exit.
+        self.runtime = Runtime(self.root, context=self.context)
+
+        with self.subTest('unrelated turn'):
+            unrelated = self.runtime.pre_llm_call(self.session, user_message='Tell me a joke.')
+            self.assertNotIn('Current construction progress:', unrelated['context'])
+            self.assertIsNone(self.llm(turn='unrelated-turn'))
+            self.assertIsNone(self.runtime.pre_tool_call(
+                'read_file', {'path': 'synthetic-input'}, session_id=self.session))
+
+        with self.subTest('explicit resume'):
+            resumed = self.runtime.pre_llm_call(self.session, user_message='continue')
+            self.assertIn('Current construction progress:', resumed['context'])
+            self.assertEqual(self.llm(turn='new-turn')['request']['tool_choice'], 'required')
+            self.runtime.construction.end_turn(session_id=self.session, turn_id='new-turn', interrupted=True)
+            self.assertTrue(self.runtime._session(self.session)['build_paused'])
+
+    def test_restart_preserves_active_build_without_an_assigned_turn(self):
+        self.start()
+        self.runtime = Runtime(self.root, context=self.context)
+        self.assertEqual(self.llm(turn='first-turn')['request']['tool_choice'], 'required')
+
+    def test_restart_before_kit_creation_pauses_until_a_fresh_turn(self):
+        self.runtime.command('Build ' + self.goal, session_id=self.session,
+                             source=SimpleNamespace(user_id='owner', is_bot=False))
+        self.assertEqual(self.llm(turn='old')['request']['tool_choice'], 'required')
+        self.runtime = Runtime(self.root, context=self.context)
+        state = self.runtime._session(self.session)
+        self.assertIsNone(state.get('building_id'))
+        self.assertIsNone(state['build_turn'])
+        unrelated = self.runtime.pre_llm_call(self.session, user_message='Tell me a joke.')['context']
+        self.assertNotIn(self.goal, unrelated)
+        self.assertIn('resume the build', unrelated)
+        self.assertIsNone(self.llm(turn='unrelated'))
+        resumed = self.runtime.pre_llm_call(self.session, user_message='OK, continue.')['context']
+        self.assertIn(self.goal, resumed)
+        self.assertEqual(state['build_authorization']['actor'], 'owner')
+        self.assertEqual(self.llm(turn='new')['request']['tool_choice'], 'required')
+        self.assertEqual(self.runtime.construction.read(self.session)['build_turn'], 'new')
+
+    def test_only_a_resume_request_restarts_an_interrupted_build(self):
+        self.runtime._save_command_request('Build ' + self.goal, self.session, self.goal)
+        self.start()
+        self.llm(turn='lost-turn')
+        self.runtime = Runtime(self.root, context=self.context)
+        for message in ('Please do not continue building this specialist.',
+                        'Help me write a resume for a job.', 'Continue the story.',
+                        'OK, do not continue.', 'Resume tips for a specialist.',
+                        'Continue the story about my specialist.', 'Continue building my resume.'):
+            with self.subTest(message=message):
+                context = self.runtime.pre_llm_call(self.session, user_message=message)['context']
+                self.assertIsNone(self.llm(turn='unrelated-turn'))
+                self.assertNotIn('Current construction progress:', context)
+                self.assertNotIn(self.goal, context)
+                self.assertIn('resume the build', context)
+                self.assertTrue(self.runtime._session(self.session)['build_paused'])
+
+        for message in ('Adeptory, please continue building my specialist.', 'Can you resume the build?',
+                        'Resume', 'Continue building', 'Please continue where we left off.',
+                        'OK, continue.', 'Continue building my missing-field specialist.',
+                        'Resume my specialist build from where we left off.',
+                        'Please continue the build and test it on another sample.'):
+            with self.subTest(message=message):
+                context = self.runtime.pre_llm_call(self.session, user_message=message)['context']
+                self.assertIn('Current construction progress:', context)
+                self.assertIn(self.goal, context)
+                self.assertEqual(self.llm(turn='next-turn')['request']['tool_choice'], 'required')
+                self.runtime.construction.end_turn(session_id=self.session, turn_id='next-turn', interrupted=True)
+
     def test_matching_host_clarify_answer_resolves_and_unblocks_only_that_work(self):
         kit_id, args, result = self.prepare_question()
         plan = self.runtime.builder.plans.read(kit_id)
