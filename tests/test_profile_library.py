@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 import importlib.util
 import sys
@@ -163,7 +164,15 @@ class ProfileLibraryTests(unittest.TestCase):
         self.document()
         self.entry()
         self.complete_construction()
-        self.runtime.pre_llm_call(session_id='chat', user_message='Build this synthetic diagnostic reference specialist.')
+        source = SimpleNamespace(platform=SimpleNamespace(value='local'), chat_type='dm',
+                                 chat_id='chat', user_id='owner', is_bot=False, profile=None)
+        self.runtime.pre_llm_call(
+            session_id='chat',
+            user_message='Build this synthetic diagnostic reference specialist.',
+            platform='local',
+            session_key='local:dm:chat',
+            source=source,
+        )
         (self.profile / 'config.yaml').write_text(
             '_config_version: 53\nmodel:\n  provider: example-provider\n'
             '  default: example-model\n  api_key: placeholder\n', encoding='utf8')

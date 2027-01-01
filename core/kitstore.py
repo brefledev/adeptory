@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 
 from .model import (AdoptionRecord, Claim, Kit, KitError, SCHEMA_VERSION,
                     SourceRecord, ToolCapability, WorkflowStep, valid_id)
@@ -29,15 +30,20 @@ def _record(cls, data):
     return cls(**deepcopy(data))
 
 
-def kit_from_dict(data: dict) -> Kit:
-    kit = _record(Kit, data)
+def _kit_records(data, record):
+    kit = record(Kit, data)
     for name, cls in (("sources", SourceRecord), ("claims", Claim),
                       ("workflow", WorkflowStep), ("capabilities", ToolCapability)):
         records = getattr(kit, name)
         if not isinstance(records, list):
             raise KitError(f"{name} must be a list")
-        setattr(kit, name, [_record(cls, record) for record in records])
-    kit.adoption = _record(AdoptionRecord, kit.adoption)
+        setattr(kit, name, [record(cls, item) for item in records])
+    kit.adoption = record(AdoptionRecord, kit.adoption)
+    return kit
+
+
+def kit_from_dict(data: dict) -> Kit:
+    kit = _kit_records(data, _record)
     errors = validate_kit(kit)
     if errors:
         raise KitError("invalid kit: " + "; ".join(errors))
@@ -180,6 +186,10 @@ class KitStore:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._path("kits").mkdir(exist_ok=True)
+        self._cache_lock = threading.RLock()
+        self._validated_kit = None
+        self._lock_thread = threading.RLock()
+        self._lock_depth = 0
 
     def _path(self, *parts):
         path = self.root.joinpath(*parts)
@@ -195,37 +205,58 @@ class KitStore:
 
     @contextmanager
     def _lock(self):
+        """Acquire the kit-store writer lock.
+
+        Global lock ordering invariant: when an operation requires both the
+        library writer lock and the kit-store writer lock, callers MUST acquire
+        ``library.lock`` before ``store._lock()``. ``KitStore`` never acquires
+        ``library.lock`` while holding ``_lock()``.
+        """
         database = self._path(".adeptory-kit-writer.sqlite")
         marker = self._path(".adeptory-write.lock")
         for path in (database, marker):
             if path.is_symlink() or path.resolve() != path:
                 raise KitError(f"kit store writer lock cannot be redirected: {path.name}")
-        with ExitStack() as stack:
-            try:
-                connection = sqlite3.connect(database, timeout=0)
-                stack.callback(connection.close)
-                connection.execute("BEGIN IMMEDIATE")
-            except sqlite3.Error as exc:
-                # Older Python versions expose only the message.
-                name = getattr(exc, "sqlite_errorname", "")
-                if (name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
-                        or str(exc) in ("database is locked", "database table is locked")):
-                    raise KitError("another writer holds the kit store; retry after it finishes") from exc
-                raise KitError("cannot acquire kit store writer lock; check "
-                               ".adeptory-kit-writer.sqlite and store permissions") from exc
+        self._lock_thread.acquire()
+        entered = False
+        try:
+            if self._lock_depth > 0:
+                self._lock_depth += 1
+                entered = True
+                yield
+                return
+            with ExitStack() as stack:
+                try:
+                    connection = sqlite3.connect(database, timeout=0)
+                    stack.callback(connection.close)
+                    connection.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error as exc:
+                    # Older Python versions expose only the message.
+                    name = getattr(exc, "sqlite_errorname", "")
+                    if (name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
+                            or str(exc) in ("database is locked", "database table is locked")):
+                        raise KitError("another writer holds the kit store; retry after it finishes") from exc
+                    raise KitError("cannot acquire kit store writer lock; check "
+                                   ".adeptory-kit-writer.sqlite and store permissions") from exc
 
-            # Older writers create a regular file exclusively. A directory blocks
-            # them and can be reused after a crash by the next SQLite lock holder.
-            try:
-                marker.mkdir(mode=0o700)
-            except FileExistsError as exc:
-                if not marker.is_dir():
-                    raise KitError("another writer may hold the legacy kit store lock; "
-                                   "stop all older writers before removing .adeptory-write.lock") from exc
-                if marker.is_symlink() or marker.resolve() != marker or any(marker.iterdir()):
-                    raise KitError("expected an empty lock directory at .adeptory-write.lock") from exc
-            stack.callback(marker.rmdir)
-            yield
+                # Older writers create a regular file exclusively. A directory blocks
+                # them and can be reused after a crash by the next SQLite lock holder.
+                try:
+                    marker.mkdir(mode=0o700)
+                except FileExistsError as exc:
+                    if not marker.is_dir():
+                        raise KitError("another writer may hold the legacy kit store lock; "
+                                       "stop all older writers before removing .adeptory-write.lock") from exc
+                    if marker.is_symlink() or marker.resolve() != marker or any(marker.iterdir()):
+                        raise KitError("expected an empty lock directory at .adeptory-write.lock") from exc
+                stack.callback(marker.rmdir)
+                self._lock_depth = 1
+                entered = True
+                yield
+        finally:
+            if entered:
+                self._lock_depth -= 1
+            self._lock_thread.release()
 
     @staticmethod
     def _write(path, data):
@@ -245,12 +276,21 @@ class KitStore:
     def load(self, kit_id):
         path = self._kit_path(kit_id)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            raw = path.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
         except (OSError, ValueError) as exc:
             raise KitError(f"cannot load kit {kit_id}: {exc}") from exc
+        # Only reuse validation for identical bytes. Every caller owns fresh
+        # records, including all nested lists and dictionaries from json.loads.
+        with self._cache_lock:
+            validated = self._validated_kit == (kit_id, raw)
+        if validated:
+            return _kit_records(data, lambda cls, item: cls(**item))
         kit = kit_from_dict(data)
         if kit.id != kit_id:
             raise KitError("stored kit identity differs from requested identity")
+        with self._cache_lock:
+            self._validated_kit = (kit_id, raw)
         return kit
 
     def save(self, kit):
@@ -295,7 +335,8 @@ class KitStore:
             else:
                 kit.adoption = AdoptionRecord()
                 self._write(path, kit.to_dict())
-        self.sync_capability_roadmap(kit.id)
+        if self._lock_depth == 0:
+            self.sync_capability_roadmap(kit.id)
         return kit
 
     def sync_capability_roadmap(self, kit_id):

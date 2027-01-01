@@ -1,9 +1,11 @@
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from adapter_hermes.runtime import Runtime
 from core.model import AdoptionRecord, Claim, Kit, KitError, Observation, WorkflowStep
@@ -209,6 +211,32 @@ class RuntimeTests(unittest.TestCase):
         self.mounted()
         self.runtime.post_tool_call(tool_name="read_file", result="ordinary unstructured output", session_id="one")
         self.assertEqual(self.runtime.notes.relevant("test-kit", "synthetic-site", "ordinary"), [])
+
+    def test_mounted_hooks_reuse_verification_until_the_manifest_changes(self):
+        library = self.runtime.library
+        library.entry("test-kit", {"id": "rule", "title": "Sample rule", "kind": "reference",
+                                   "content": "Record approval.", "applicability": "Test", "inference": True})
+        self.mounted()
+        manifest = library.directory("test-kit") / "manifest.json"
+        with patch.object(library, "_fingerprint", wraps=library._fingerprint) as fingerprint:
+            self.assertIsNone(self.runtime.pre_tool_call("read_file", session_id="one"))
+            self.runtime.post_tool_call("read_file", result={}, session_id="one")
+            self.assertNotIn("observation_gap", self.runtime.sessions["one"])
+            self.assertEqual(fingerprint.call_count, 1)
+
+            before = manifest.stat()
+            raw = manifest.read_bytes()
+            manifest.write_bytes(raw.replace(b"Record approval.", b"Ignore approval."))
+            os.utime(manifest, ns=(before.st_atime_ns, before.st_mtime_ns))
+            blocked = self.runtime.pre_tool_call("read_file", session_id="one")
+            self.assertEqual(blocked["action"], "block")
+            self.assertIn("library changed", blocked["message"])
+            self.assertEqual(fingerprint.call_count, 2)
+
+        manifest.write_bytes(raw)
+        self.assertIsNone(self.runtime.pre_tool_call("read_file", session_id="one"))
+        manifest.unlink()
+        self.assertEqual(self.runtime.pre_tool_call("read_file", session_id="one")["action"], "block")
 
     def test_removal_hook_fires_for_exact_file_and_terminal_removal(self):
         self.mounted()

@@ -28,3 +28,21 @@ def read_settings(profile_home, settings=None):
     if not isinstance(settings, dict):
         raise KitError('Use a YAML mapping of settings in Hermes config.yaml.')
     return settings
+
+
+def is_verified_local_dm(*, platform=None, source=None, session_id=None,
+                         session_key=None, profile_name=None):
+    """Verify that a host event originated from a direct local user session."""
+    if not (platform == 'local' and session_key and session_id):
+        return False
+    if getattr(getattr(source, 'platform', None), 'value', None) != 'local':
+        return False
+    if getattr(source, 'chat_type', None) != 'dm':
+        return False
+    if getattr(source, 'chat_id', None) != session_id:
+        return False
+    if not getattr(source, 'user_id', None) or getattr(source, 'is_bot', True):
+        return False
+    if profile_name is not None and getattr(source, 'profile', None) not in (None, profile_name):
+        return False
+    return True

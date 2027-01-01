@@ -1,8 +1,10 @@
 """Profile-owned, portable knowledge with intact evidence and retrieval context."""
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -23,6 +25,12 @@ _WRITER_LOCKS_GUARD = threading.Lock()
 
 
 class _LibraryWriterLock:
+    """Process- and thread-safe writer lock for a library root.
+
+    Global lock ordering invariant: whenever both the library lock and a
+    ``KitStore._lock()`` are needed in the same call chain, ``library.lock``
+    MUST always be acquired before ``store._lock()``.
+    """
     def __init__(self, root):
         self.root = root
         self.thread = threading.RLock()
@@ -96,14 +104,53 @@ class KnowledgeLibrary:
         self.root = Path(root).resolve()
         self.lock = _writer_lock(self.root)
         self.on_change = None
+        self.on_change_transaction = None
+        self._cache_lock = threading.RLock()
+        self._verified_manifest = None
+        self._cached_fingerprint = None
+        self._root_index_cache = {}
+
+    def _change_transaction(self, kit_id):
+        if self.on_change is not None and self.on_change_transaction is not None:
+            return self.on_change_transaction(kit_id)
+        return nullcontext()
 
     def fingerprint(self, kit_id):
-        state = self.state(kit_id)
+        raw = self._manifest_bytes(kit_id)
+        with self._cache_lock:
+            cached = self._cached_fingerprint
+            if cached is not None and cached[0] == kit_id and cached[1] == raw:
+                return cached[2]
+        digest = self._fingerprint(self._decode_manifest(kit_id, raw))
+        with self._cache_lock:
+            self._cached_fingerprint = (kit_id, raw, digest)
+        return digest
+
+    @staticmethod
+    def _fingerprint(state):
         ignored = {'captured_at', 'retrieved_at', 'updated_at', 'receipt', 'revision'}
         content = {key: {identity: {k: v for k, v in record.items() if k not in ignored}
                          for identity, record in state[key].items()}
                    for key in ('documents', 'entries')}
         return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode('utf8')).hexdigest()
+
+    def matches_fingerprint(self, kit_id, expected):
+        """Check the current file on every hook, reusing only an identical verified snapshot."""
+        raw = self._manifest_bytes(kit_id)
+        key = (kit_id, expected, raw)
+        with self._cache_lock:
+            if key == self._verified_manifest:
+                return True
+        state = self._decode_manifest(kit_id, raw)
+        # Preserve source metadata validation on a new snapshot. Search and read
+        # still compute time-dependent review dates at the time of use.
+        self._coverage(kit_id, state)
+        if expected or state['documents'] or state['entries']:
+            if expected != self._fingerprint(state):
+                return False
+        with self._cache_lock:
+            self._verified_manifest = key
+        return True
 
     def directory(self, kit_id):
         path = self.root / valid_id(kit_id)
@@ -111,10 +158,20 @@ class KnowledgeLibrary:
             raise KitError('library path escapes profile')
         return path
 
-    def state(self, kit_id):
+    def _manifest_bytes(self, kit_id):
         path = self.directory(kit_id) / 'manifest.json'
-        return json.loads(path.read_text(encoding='utf8')) if path.exists() else {
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _decode_manifest(kit_id, raw):
+        return json.loads(raw.decode('utf8')) if raw is not None else {
             'schema_version': 1, 'kit_id': kit_id, 'documents': {}, 'entries': {}}
+
+    def state(self, kit_id):
+        return self._decode_manifest(kit_id, self._manifest_bytes(kit_id))
 
     def _save(self, kit_id, state, changed=None):
         base = self.directory(kit_id)
@@ -173,14 +230,68 @@ class KnowledgeLibrary:
             lines += ['## Capabilities', '',
                       '[Capability roadmap](capability-roadmap.md) records available tools, planned work and the improvement cycle.', '']
         (base / '_index.md').write_text('\n'.join(lines), encoding='utf8')
-        navigation = ['# Profile library', '', 'Each specialist owns its source-backed knowledge and maintenance record.', '']
-        for manifest in sorted(self.root.glob('*/manifest.json')):
-            if manifest.is_symlink() or not manifest.resolve().is_relative_to(self.root):
-                continue
-            other = json.loads(manifest.read_text(encoding='utf8'))
-            navigation.append(f"- [{other.get('goal', other['kit_id'])}]({other['kit_id']}/_index.md) — "
-                              f"{len(other['documents'])} sources, {len(other['entries'])} knowledge entries")
-        (self.root / '_index.md').write_text('\n'.join(navigation) + '\n', encoding='utf8')
+        self._update_root_index(kit_id, state)
+
+    def _update_root_index(self, kit_id, state):
+        current_line = (f"- [{state.get('goal', kit_id)}]({kit_id}/_index.md) — "
+                        f"{len(state['documents'])} sources, {len(state['entries'])} knowledge entries")
+        current_manifest = self.directory(kit_id) / 'manifest.json'
+        try:
+            current_hash = hashlib.sha256(current_manifest.read_bytes()).digest()
+        except OSError:
+            current_hash = None
+        entries = []
+        seen = set()
+        if self.root.is_dir():
+            with os.scandir(self.root) as scan:
+                dirs = sorted((item for item in scan if item.is_dir(follow_symlinks=False)),
+                              key=lambda item: item.name)
+        else:
+            dirs = []
+        with self._cache_lock:
+            for item in dirs:
+                name = item.name
+                if name == kit_id:
+                    entries.append((name, current_line))
+                    seen.add(name)
+                    if current_hash is not None:
+                        self._root_index_cache[name] = (current_hash, current_line)
+                    continue
+                manifest = Path(item.path) / 'manifest.json'
+                if manifest.is_symlink() or not manifest.is_file():
+                    continue
+                if not manifest.resolve().is_relative_to(self.root):
+                    continue
+                seen.add(name)
+                try:
+                    raw = manifest.read_bytes()
+                except OSError:
+                    continue
+                digest = hashlib.sha256(raw).digest()
+                cached = self._root_index_cache.get(name)
+                if cached is not None and cached[0] == digest:
+                    entries.append((name, cached[1]))
+                    continue
+                other = json.loads(raw.decode('utf8'))
+                line = (f"- [{other.get('goal', other['kit_id'])}]({other['kit_id']}/_index.md) — "
+                        f"{len(other['documents'])} sources, {len(other['entries'])} knowledge entries")
+                self._root_index_cache[name] = (digest, line)
+                entries.append((name, line))
+            for stale in set(self._root_index_cache) - seen:
+                self._root_index_cache.pop(stale, None)
+        navigation = ['# Profile library', '',
+                      'Each specialist owns its source-backed knowledge and maintenance record.', '']
+        navigation.extend(line for _name, line in entries)
+        rendered_bytes = ('\n'.join(navigation) + '\n').encode('utf8')
+        index_path = self.root / '_index.md'
+        if index_path.is_symlink():
+            raise KitError('library index cannot be redirected')
+        try:
+            existing = index_path.read_bytes()
+        except FileNotFoundError:
+            existing = None
+        if existing != rendered_bytes:
+            index_path.write_bytes(rendered_bytes)
 
     def initialize(self, kit_id, goal, subject):
         with self.lock:
@@ -274,15 +385,17 @@ class KnowledgeLibrary:
                             captured_at=now(), capture_status='host-reported',
                             revision=(old or {}).get('revision', 0) + (0 if old and old['sha256'] == digest else 1))
             base = self.directory(kit_id)
-            blob = base / document['text_path']
-            blob.parent.mkdir(parents=True, exist_ok=True)
-            if not blob.exists():
-                blob.write_bytes(data['text'].encode('utf8'))
-            if old and old != document:
-                atomic_json(base / 'sources' / 'history' / f"{data['id']}-{old['sha256']}.json", old)
-            state['documents'][data['id']] = document
-            self._save(kit_id, state, ('document', document['id']))
-            if self.on_change:
+            use_tx = self.on_change is not None and self.on_change_transaction is not None
+            with self._change_transaction(kit_id):
+                blob = base / document['text_path']
+                blob.parent.mkdir(parents=True, exist_ok=True)
+                if not blob.exists():
+                    blob.write_bytes(data['text'].encode('utf8'))
+                if old and old != document:
+                    atomic_json(base / 'sources' / 'history' / f"{data['id']}-{old['sha256']}.json", old)
+                state['documents'][data['id']] = document
+                self._save(kit_id, state, ('document', document['id']))
+            if not use_tx and self.on_change:
                 self.on_change(kit_id)
             return {k: v for k, v in document.items() if k != 'receipt'}
 
@@ -328,8 +441,10 @@ class KnowledgeLibrary:
             entry['updated_at'] = now()
             entry['support_status'] = 'authored-passages-linked'
             state['entries'][entry['id']] = entry
-            self._save(kit_id, state, ('entry', entry['id']))
-            if self.on_change:
+            use_tx = self.on_change is not None and self.on_change_transaction is not None
+            with self._change_transaction(kit_id):
+                self._save(kit_id, state, ('entry', entry['id']))
+            if not use_tx and self.on_change:
                 self.on_change(kit_id)
             return self.read(kit_id, entry['id'])
 
@@ -503,25 +618,29 @@ class KnowledgeLibrary:
             raise KitError('corpus must be an ordered list of document/entry items')
         job = self.directory(kit_id) / 'imports' / (digest + '.json')
         with self.lock:
-            progress = json.loads(job.read_text(encoding='utf8')) if job.exists() else {
-                'source_sha256': digest, 'cursor': 0, 'total': len(items), 'status': 'running'}
-            end = min(progress['cursor'] + limit, len(items))
-            while progress['cursor'] < end:
-                item = items[progress['cursor']]
-                try:
-                    if not isinstance(item, dict) or item.get('kind') not in {'document', 'entry'}:
-                        raise KitError('corpus item kind must be document or entry')
-                    if item['kind'] == 'document':
-                        self.document(kit_id, item['data'])
-                    else:
-                        self.entry(kit_id, item['data'])
-                except (KitError, KeyError, TypeError, OSError) as exc:
-                    progress.update(status='blocked', error=str(exc), updated_at=now())
+            with self._change_transaction(kit_id):
+                progress = json.loads(job.read_text(encoding='utf8')) if job.exists() else {
+                    'source_sha256': digest, 'cursor': 0, 'total': len(items), 'status': 'running'}
+                end = min(progress['cursor'] + limit, len(items))
+                blocked = False
+                while progress['cursor'] < end:
+                    item = items[progress['cursor']]
+                    try:
+                        if not isinstance(item, dict) or item.get('kind') not in {'document', 'entry'}:
+                            raise KitError('corpus item kind must be document or entry')
+                        if item['kind'] == 'document':
+                            self.document(kit_id, item['data'])
+                        else:
+                            self.entry(kit_id, item['data'])
+                    except (KitError, KeyError, TypeError, OSError) as exc:
+                        progress.update(status='blocked', error=str(exc), updated_at=now())
+                        atomic_json(job, progress)
+                        blocked = True
+                        break
+                    progress.update(cursor=progress['cursor'] + 1, updated_at=now(), status='running')
+                    progress.pop('error', None)
                     atomic_json(job, progress)
-                    return {**progress, 'library': self.status(kit_id)}
-                progress.update(cursor=progress['cursor'] + 1, updated_at=now(), status='running')
-                progress.pop('error', None)
-                atomic_json(job, progress)
-            progress['status'] = 'complete' if progress['cursor'] == len(items) else 'running'
-            atomic_json(job, progress)
+                if not blocked:
+                    progress['status'] = 'complete' if progress['cursor'] == len(items) else 'running'
+                    atomic_json(job, progress)
             return {**progress, 'library': self.status(kit_id)}

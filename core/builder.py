@@ -1,4 +1,5 @@
 """Resumable generic intake and proposal operations for host research tools."""
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -58,17 +59,42 @@ class Builder:
         self.store.library = self.library
         self.plans = BuildPlan(self.library)
         self.library.on_change = self.bind_library
+        self.library.on_change_transaction = self._library_change_transaction
+
+    @contextmanager
+    def _library_change_transaction(self, kit_id):
+        """Acquire store._lock() before library mutations so lock contention leaves zero disk writes.
+
+        Must be entered while holding ``library.lock`` (global order: ``library.lock -> store._lock()``).
+        """
+        with self.store._lock():
+            self.store.load(kit_id)
+            yield
+            if self.library.on_change is not None:
+                self.library.on_change(kit_id)
+        if self.store._lock_depth == 0:
+            self.store.sync_capability_roadmap(kit_id)
 
     def bind_library(self, kit_id):
         """A meaningful library revision participates in the existing adoption/version boundary."""
-        status = self.library.status(kit_id)
-        if not status['documents'] and not status['entries']:
-            return
         kit = self.store.load(kit_id)
-        fingerprint = self.library.fingerprint(kit_id)
-        if kit.scope.get('library_fingerprint') != fingerprint:
-            kit.scope['library_fingerprint'] = fingerprint
-            self.store.save(kit)
+        expected = kit.scope.get('library_fingerprint')
+        if self.library.matches_fingerprint(kit_id, expected):
+            return
+        state = self.library.state(kit_id)
+        if not state['documents'] and not state['entries']:
+            return
+        fingerprint = self.library._fingerprint(state)
+        if expected != fingerprint:
+            saved = False
+            with self.store._lock():
+                kit = self.store.load(kit_id)
+                if kit.scope.get('library_fingerprint') != fingerprint:
+                    kit.scope['library_fingerprint'] = fingerprint
+                    self.store.save(kit)
+                    saved = True
+            if saved and self.store._lock_depth == 0:
+                self.store.sync_capability_roadmap(kit_id)
 
     def start(self, goal, subject, scope=None, fixture=False):
         kit = Kit(id="kit-" + uuid.uuid4().hex[:16], goal=goal, subject=subject,
