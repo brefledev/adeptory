@@ -61,12 +61,15 @@ class Builder:
 
     def bind_library(self, kit_id):
         """A meaningful library revision participates in the existing adoption/version boundary."""
-        status = self.library.status(kit_id)
-        if not status['documents'] and not status['entries']:
-            return
         kit = self.store.load(kit_id)
-        fingerprint = self.library.fingerprint(kit_id)
-        if kit.scope.get('library_fingerprint') != fingerprint:
+        expected = kit.scope.get('library_fingerprint')
+        if self.library.matches_fingerprint(kit_id, expected):
+            return
+        state = self.library.state(kit_id)
+        if not state['documents'] and not state['entries']:
+            return
+        fingerprint = self.library._fingerprint(state)
+        if expected != fingerprint:
             kit.scope['library_fingerprint'] = fingerprint
             self.store.save(kit)
 

@@ -203,6 +203,13 @@ class KitStore:
 
     @contextmanager
     def _lock(self):
+        """Acquire the kit-store writer lock.
+
+        Global lock ordering invariant: when an operation requires both the
+        library writer lock and the kit-store writer lock, callers MUST acquire
+        ``library.lock`` before ``store._lock()``. ``KitStore`` never acquires
+        ``library.lock`` while holding ``_lock()``.
+        """
         database = self._path(".adeptory-kit-writer.sqlite")
         marker = self._path(".adeptory-write.lock")
         for path in (database, marker):

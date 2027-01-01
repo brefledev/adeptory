@@ -23,10 +23,16 @@ class ConstructionControllerTests(unittest.TestCase):
         self.session = 'synthetic-chat'
         self.goal = 'Build a specialist that classifies missing fields in synthetic records.'
 
+    def local_dm(self, session=None, user_id='synthetic-user'):
+        session = session or self.session
+        source = SimpleNamespace(platform=SimpleNamespace(value='local'), chat_type='dm',
+                                 chat_id=session, user_id=user_id, is_bot=False, profile=None)
+        return dict(session_id=session, session_key='local:dm:' + session, platform='local', source=source)
+
     def start(self, session=None, authorize=True):
         session = session or self.session
         if authorize:
-            self.runtime.pre_llm_call(session_id=session, user_message=self.goal)
+            self.runtime.pre_llm_call(user_message=self.goal, **self.local_dm(session))
         response = json.loads(self.runtime.tool('adeptory_build', {
             'operation': 'start', 'goal': self.goal, 'subject': 'Synthetic missing-field classification',
             'scope': {'delivery': 'current-chat'}}, session))
@@ -55,7 +61,7 @@ class ConstructionControllerTests(unittest.TestCase):
         self.assertEqual(self.runtime.store.list(), [])
 
     def test_required_profile_delivery_survives_changed_scope_metadata(self):
-        self.runtime.pre_llm_call(session_id=self.session, user_message=self.goal)
+        self.runtime.pre_llm_call(user_message=self.goal, **self.local_dm())
         result = json.loads(self.runtime.tool('adeptory_build', {
             'operation': 'start', 'goal': self.goal, 'subject': 'Synthetic records'}, self.session))
         kit_id = result['id']
@@ -179,7 +185,7 @@ class ConstructionControllerTests(unittest.TestCase):
         self.assertTrue(finished['complete'], finished)
         kit, _state = self.runtime._mounted(self.session)
         self.assertEqual(kit.adoption.origin, 'verified-user-build-request')
-        self.assertEqual(kit.adoption.actor, 'session:' + self.session)
+        self.assertEqual(kit.adoption.actor, 'local:synthetic-user:' + self.session)
         self.context.inject_message.assert_not_called()
 
     def test_authentic_build_command_authorizes_use_and_model_metadata_cannot(self):
@@ -225,7 +231,7 @@ class ConstructionControllerTests(unittest.TestCase):
 
     def test_explicit_resume_restores_conversational_build_guidance_after_restart(self):
         request = 'Please use Adeptory to build a specialist for synthetic records.'
-        self.runtime.pre_llm_call(self.session, user_message=request)
+        self.runtime.pre_llm_call(user_message=request, **self.local_dm())
         kit_id = self.start(authorize=False)
         saved_progress = self.runtime.construction.progress(self.session, kit_id)
         authorization = self.runtime._session(self.session)['build_authorization']
@@ -277,8 +283,7 @@ class ConstructionControllerTests(unittest.TestCase):
         self.assertEqual(self.llm(turn='first-turn')['request']['tool_choice'], 'required')
 
     def test_restart_before_kit_creation_pauses_until_a_fresh_turn(self):
-        self.runtime.command('Build ' + self.goal, session_id=self.session,
-                             source=SimpleNamespace(user_id='owner', is_bot=False))
+        self.runtime.command('Build ' + self.goal, **self.local_dm(user_id='owner'))
         self.assertEqual(self.llm(turn='old')['request']['tool_choice'], 'required')
         self.runtime = Runtime(self.root, context=self.context)
         state = self.runtime._session(self.session)

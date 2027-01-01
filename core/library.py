@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -23,6 +24,12 @@ _WRITER_LOCKS_GUARD = threading.Lock()
 
 
 class _LibraryWriterLock:
+    """Process- and thread-safe writer lock for a library root.
+
+    Global lock ordering invariant: whenever both the library lock and a
+    ``KitStore._lock()`` are needed in the same call chain, ``library.lock``
+    MUST always be acquired before ``store._lock()``.
+    """
     def __init__(self, root):
         self.root = root
         self.thread = threading.RLock()
@@ -98,9 +105,20 @@ class KnowledgeLibrary:
         self.on_change = None
         self._cache_lock = threading.RLock()
         self._verified_manifest = None
+        self._cached_fingerprint = None
+        self._root_index_cache = {}
+        self._root_index_text = None
 
     def fingerprint(self, kit_id):
-        return self._fingerprint(self.state(kit_id))
+        raw = self._manifest_bytes(kit_id)
+        with self._cache_lock:
+            cached = self._cached_fingerprint
+            if cached is not None and cached[0] == kit_id and cached[1] == raw:
+                return cached[2]
+        digest = self._fingerprint(self._decode_manifest(kit_id, raw))
+        with self._cache_lock:
+            self._cached_fingerprint = (kit_id, raw, digest)
+        return digest
 
     @staticmethod
     def _fingerprint(state):
@@ -206,14 +224,63 @@ class KnowledgeLibrary:
             lines += ['## Capabilities', '',
                       '[Capability roadmap](capability-roadmap.md) records available tools, planned work and the improvement cycle.', '']
         (base / '_index.md').write_text('\n'.join(lines), encoding='utf8')
-        navigation = ['# Profile library', '', 'Each specialist owns its source-backed knowledge and maintenance record.', '']
-        for manifest in sorted(self.root.glob('*/manifest.json')):
-            if manifest.is_symlink() or not manifest.resolve().is_relative_to(self.root):
+        self._update_root_index(kit_id, state)
+
+    def _update_root_index(self, kit_id, state):
+        current_line = (f"- [{state.get('goal', kit_id)}]({kit_id}/_index.md) — "
+                        f"{len(state['documents'])} sources, {len(state['entries'])} knowledge entries")
+        current_manifest = self.directory(kit_id) / 'manifest.json'
+        try:
+            current_stat = current_manifest.stat()
+            current_sig = (current_stat.st_mtime_ns, current_stat.st_size)
+        except OSError:
+            current_sig = None
+        entries = []
+        seen = set()
+        if self.root.is_dir():
+            with os.scandir(self.root) as scan:
+                dirs = sorted((item for item in scan if item.is_dir(follow_symlinks=False)),
+                              key=lambda item: item.name)
+        else:
+            dirs = []
+        for item in dirs:
+            name = item.name
+            if name == kit_id:
+                entries.append((name, current_line))
+                seen.add(name)
+                if current_sig is not None:
+                    self._root_index_cache[name] = (*current_sig, current_line)
+                continue
+            manifest = Path(item.path) / 'manifest.json'
+            if manifest.is_symlink() or not manifest.is_file():
+                continue
+            if not manifest.resolve().is_relative_to(self.root):
+                continue
+            seen.add(name)
+            try:
+                stat = manifest.stat()
+                sig = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                continue
+            cached = self._root_index_cache.get(name)
+            if cached is not None and cached[:2] == sig:
+                entries.append((name, cached[2]))
                 continue
             other = json.loads(manifest.read_text(encoding='utf8'))
-            navigation.append(f"- [{other.get('goal', other['kit_id'])}]({other['kit_id']}/_index.md) — "
-                              f"{len(other['documents'])} sources, {len(other['entries'])} knowledge entries")
-        (self.root / '_index.md').write_text('\n'.join(navigation) + '\n', encoding='utf8')
+            line = (f"- [{other.get('goal', other['kit_id'])}]({other['kit_id']}/_index.md) — "
+                    f"{len(other['documents'])} sources, {len(other['entries'])} knowledge entries")
+            self._root_index_cache[name] = (*sig, line)
+            entries.append((name, line))
+        for stale in set(self._root_index_cache) - seen:
+            self._root_index_cache.pop(stale, None)
+        navigation = ['# Profile library', '',
+                      'Each specialist owns its source-backed knowledge and maintenance record.', '']
+        navigation.extend(line for _name, line in entries)
+        rendered = '\n'.join(navigation) + '\n'
+        index_path = self.root / '_index.md'
+        if self._root_index_text != rendered or not index_path.is_file():
+            index_path.write_text(rendered, encoding='utf8')
+            self._root_index_text = rendered
 
     def initialize(self, kit_id, goal, subject):
         with self.lock:

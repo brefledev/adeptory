@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import sys
 
-from .host_config import KitError, read_settings
+from .host_config import KitError, is_verified_local_dm, read_settings
 
 
 def start_reply(ctx, profile_home, brief, *, session_id, session_key, platform, source):
@@ -28,12 +28,8 @@ def start_reply(ctx, profile_home, brief, *, session_id, session_key, platform, 
             return False, 'Check plugins.entries.adeptory in Hermes config.yaml. Your full request is saved.'
     if entry.get('allow_gateway_injection') is True:
         return False, 'Hermes could not start the AI response. Your full request is saved.'
-    local_user = (platform == 'local' and session_key and session_id
-                  and getattr(getattr(source, 'platform', None), 'value', None) == 'local'
-                  and getattr(source, 'chat_type', None) == 'dm'
-                  and getattr(source, 'chat_id', None) == session_id
-                  and bool(getattr(source, 'user_id', None))
-                  and not getattr(source, 'is_bot', True))
+    local_user = is_verified_local_dm(
+        platform=platform, source=source, session_id=session_id, session_key=session_key)
     choose = getattr(ctx, 'ask_choice', None)
     if not local_user or not callable(choose):
         return False, 'Hermes needs permission for Adeptory to start AI replies. Your full request is saved.'

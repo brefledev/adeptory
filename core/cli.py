@@ -104,6 +104,10 @@ def main(argv=None):
     evaluation.add_argument("--profile-root")
     evaluation.add_argument("--kit-id")
     evaluation.add_argument("--runner")
+    upgrade = commands.add_parser("upgrade-profile")
+    upgrade.add_argument("profile_root")
+    upgrade.add_argument("--source", dest="source_repo")
+    upgrade.add_argument("--backup-dir")
     args = parser.parse_args(argv)
     try:
         if args.command == "validate":
@@ -122,6 +126,12 @@ def main(argv=None):
             result = {"kit_id": kit.id, "version": kit.version, "adoption": kit.adoption.status, "gaps": gaps}
         elif args.command == "export":
             result = {"export": str(_export(Path(args.data), args.kit, Path(args.destination)))}
+        elif args.command == "upgrade-profile":
+            try:
+                from ..adapter_hermes.profile_bundle import upgrade_profile
+            except ImportError:
+                from adapter_hermes.profile_bundle import upgrade_profile
+            result = upgrade_profile(args.profile_root, source_repo=args.source_repo, backup_dir=args.backup_dir)
         else:
             if args.run_live:
                 if args.mechanics_only or not args.profile_root or not args.kit_id or not args.runner:

@@ -26,8 +26,7 @@ class BuildIsolationTests(unittest.TestCase):
         state = runtime._session(self.session)
         state.update(profile_name='toy', profile_bundle={'kit_id': first}, bundle_version=1,
                      host_refusal={'count': 1}, build_pause_reason='old refusal', finish_requested=True)
-        runtime.command('Build another specialist', session_id=self.session,
-                        source=SimpleNamespace(user_id='new-requester', is_bot=False))
+        runtime.command('Build another specialist', **self.chat.local_dm(user_id='new-requester'))
         second = self.chat.start(authorize=False)
         self.assertEqual(runtime.construction.progress(self.session, second)['observed_tools'], [])
         control = self.restart()

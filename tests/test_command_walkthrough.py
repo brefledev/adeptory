@@ -90,8 +90,15 @@ class CommandWalkthrough(unittest.TestCase):
         self.assertIn("historical", why)
         self.assertIn("inspect", why)
         resumed = Runtime(self.directory.name)
-        self.assertIn("Describe the job", resumed.command("", **self.context))
-        self.assertNotIn("kit_id", resumed.sessions.get("chat", {}))
+        self.assertIn("active in this chat", resumed.command("", **self.context))
+        self.assertEqual(resumed.sessions["chat"]["kit_id"], "research-kit")
+        self.assertIn("inspect", resumed.command("why", **self.context))
+        other_source = SimpleNamespace(platform=SimpleNamespace(value="local"), chat_type="dm",
+                                       chat_id="other-chat", user_id="reader", is_bot=False, profile=None)
+        other_context = dict(session_id="other-chat", session_key="local:dm:other-chat",
+                             platform="local", source=other_source)
+        self.assertIn("Describe the job", resumed.command("", **other_context))
+        self.assertNotIn("kit_id", resumed.sessions.get("other-chat", {}))
         self.assertIn("Activated", resumed.command("activate research-kit", **self.context))
 
     def test_substantive_choices_require_explicit_deferral(self):

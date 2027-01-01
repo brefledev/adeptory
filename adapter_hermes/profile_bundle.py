@@ -1,10 +1,13 @@
-"""Prepare a local native-profile distribution; installation stays with the host."""
+"""Prepare and safely upgrade local native-profile distributions."""
 import json
 import hashlib
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 
 from .host_config import read_settings
@@ -13,6 +16,237 @@ try:
     from ..core.model import KitError, valid_id
 except ImportError:
     from core.model import KitError, valid_id
+
+
+PLUGIN_TOP_FILES = ('__init__.py', 'plugin.yaml', 'README.md', 'LICENSE')
+PLUGIN_CODE_DIRS = ('core', 'adapter_hermes', 'skills', 'docs')
+STARTER_PRESERVED_NAMES = ('starter-kit.json', 'starter-authority.json', 'starter-library')
+
+
+def plugin_version(source_repo=None):
+    """Read the plugin version dynamically from plugin.yaml."""
+    root = Path(source_repo).resolve() if source_repo is not None else Path(__file__).resolve().parents[1]
+    for candidate in (root / 'plugin.yaml', root / 'adapter_hermes' / 'plugin.yaml'):
+        if candidate.is_file():
+            text = candidate.read_text(encoding='utf8')
+            try:
+                import yaml
+                data = yaml.safe_load(text)
+                if isinstance(data, dict) and data.get('version') is not None:
+                    value = str(data['version']).strip()
+                    if value:
+                        return value
+            except Exception:
+                pass
+            match = re.search(r'(?m)^version:\s*[\'"]?([^\s\'"]+)[\'"]?\s*$', text)
+            if match:
+                return match.group(1)
+    raise KitError('cannot determine plugin version from plugin.yaml')
+
+
+def _plugin_code_files(plugin_root):
+    plugin_root = Path(plugin_root).resolve()
+    for required in ('__init__.py', 'plugin.yaml', 'core', 'adapter_hermes'):
+        if not (plugin_root / required).exists():
+            raise KitError(f'plugin source is missing required path: {required}')
+    files = []
+    for name in PLUGIN_TOP_FILES:
+        candidate = plugin_root / name
+        if candidate.is_file() or candidate.is_symlink():
+            files.append(candidate)
+    for folder in PLUGIN_CODE_DIRS:
+        directory = plugin_root / folder
+        if directory.is_symlink():
+            raise KitError('plugin source contains a symlinked directory')
+        if directory.is_dir():
+            for path in directory.rglob('*'):
+                if '__pycache__' in path.parts or path.suffix == '.pyc':
+                    continue
+                if path.is_file() or path.is_symlink():
+                    files.append(path)
+    for source in files:
+        if source.is_symlink() or not source.resolve().is_relative_to(plugin_root):
+            raise KitError('plugin bundle contains an escaping source path')
+    return files
+
+
+def _verify_upgraded_plugin(profile_home, target_plugin):
+    script = """
+import importlib.util, json, sys, tempfile, types
+from pathlib import Path
+
+target = Path(sys.argv[1]).resolve()
+profile = Path(sys.argv[2]).resolve()
+spec = importlib.util.spec_from_file_location(
+    'adeptory_upgrade_verify',
+    target / '__init__.py',
+    submodule_search_locations=[str(target)],
+)
+if spec is None or spec.loader is None:
+    raise RuntimeError('cannot load plugin spec')
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+if not callable(getattr(module, 'register', None)):
+    raise RuntimeError('upgraded plugin does not expose register()')
+
+class SmokeContext:
+    def __init__(self):
+        self.tools, self.commands, self.hooks, self.skills, self.middleware = {}, {}, {}, {}, {}
+    def register_tool(self, name, toolset, schema, handler, **kwargs):
+        self.tools[name] = {'toolset': toolset, 'schema': schema, 'handler': handler}
+    def register_command(self, name, handler, **kwargs):
+        self.commands[name] = handler
+    def register_hook(self, hook_name, callback, **kwargs):
+        self.hooks[hook_name] = callback
+    def register_skill(self, name, path, **kwargs):
+        self.skills[name] = path
+    def register_middleware(self, kind, callback):
+        self.middleware[kind] = callback
+
+with tempfile.TemporaryDirectory() as smoke_root:
+    storage = types.ModuleType('plugins.plugin_storage')
+    storage.plugin_data_dir = lambda name: Path(smoke_root) / name
+    plugins_pkg = types.ModuleType('plugins')
+    plugins_pkg.plugin_storage = storage
+    sys.modules['plugins'] = plugins_pkg
+    sys.modules['plugins.plugin_storage'] = storage
+    ctx = SmokeContext()
+    runtime = module.register(ctx)
+    expected_tools = {
+        'adeptory_build', 'adeptory_library', 'adeptory_propose',
+        'adeptory_source', 'adeptory_lookup', 'adeptory_note', 'adeptory_check',
+    }
+    if set(ctx.tools) != expected_tools:
+        raise RuntimeError(f'unexpected tool set: {sorted(ctx.tools)}')
+    if 'adeptory' not in ctx.commands:
+        raise RuntimeError('missing adeptory command')
+    if set(ctx.hooks) != {'pre_llm_call', 'pre_tool_call', 'post_tool_call', 'on_session_end'}:
+        raise RuntimeError(f'unexpected hook set: {sorted(ctx.hooks)}')
+    if set(ctx.middleware) != {'llm_request', 'tool_request'}:
+        raise RuntimeError(f'unexpected middleware set: {sorted(ctx.middleware)}')
+    guidance = ctx.hooks['pre_llm_call'](session_id='upgrade-smoke', user_message='hello')
+    if not isinstance(guidance, dict) or 'context' not in guidance:
+        raise RuntimeError('smoke pre_llm_call did not return context')
+    lookup = json.loads(ctx.tools['adeptory_lookup']['handler']({}, session_id='upgrade-smoke'))
+    if not isinstance(lookup, list):
+        raise RuntimeError('smoke adeptory_lookup did not return a list')
+
+kits_dir = profile / 'plugin-data' / 'adeptory' / 'kits'
+if kits_dir.is_dir():
+    kitstore_mod = sys.modules.get('adeptory_upgrade_verify.core.kitstore')
+    if kitstore_mod is None:
+        raise RuntimeError('upgraded core.kitstore failed to import')
+    for kit_file in sorted(kits_dir.glob('*/kit.json')):
+        data = json.loads(kit_file.read_text(encoding='utf-8'))
+        kitstore_mod.kit_from_dict(data)
+"""
+    env = {key: value for key, value in os.environ.items() if key != 'PYTHONPATH'}
+    with tempfile.TemporaryDirectory(prefix='adeptory-upgrade-smoke-') as cwd:
+        result = subprocess.run(
+            [sys.executable, '-c', script, str(target_plugin), str(profile_home)],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding='utf8',
+            errors='replace',
+            timeout=60,
+        )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or f'exit code {result.returncode}').strip()
+        raise KitError(detail)
+
+
+def upgrade_profile(profile_root, source_repo=None, *, backup_dir=None):
+    """Upgrade only versioned plugin code in plugins/adeptory with verified rollback.
+
+    Strictly preserves SOUL.md, config.yaml, profile.yaml, plugin-data/ (including
+    kit.json and adoption records), library/, profile-root skills/, starter seed
+    artifacts inside plugins/adeptory, and any other plugins or guards.
+    """
+    raw_profile = Path(profile_root)
+    if raw_profile.is_symlink():
+        raise KitError('profile root cannot be a symlink')
+    profile_home = raw_profile.resolve()
+    if not profile_home.is_dir():
+        raise KitError(f'profile directory does not exist: {profile_home}')
+
+    plugins_dir = profile_home / 'plugins'
+    if plugins_dir.is_symlink() or not plugins_dir.is_dir():
+        raise KitError('target profile does not have a regular plugins directory')
+    target_plugin = plugins_dir / 'adeptory'
+    if target_plugin.is_symlink() or not target_plugin.is_dir():
+        raise KitError('target profile does not have an installed plugins/adeptory directory')
+    if not target_plugin.resolve().is_relative_to(profile_home):
+        raise KitError('target plugin directory escapes profile root')
+    for existing in target_plugin.rglob('*'):
+        if existing.is_symlink() or not existing.resolve().is_relative_to(target_plugin.resolve()):
+            raise KitError('installed plugin directory contains an escaping path')
+
+    plugin_root = Path(source_repo).resolve() if source_repo is not None else Path(__file__).resolve().parents[1]
+    if not plugin_root.is_dir():
+        raise KitError(f'plugin source directory does not exist: {plugin_root}')
+    source_files = _plugin_code_files(plugin_root)
+    new_version = plugin_version(plugin_root)
+    previous_version = plugin_version(target_plugin) if (target_plugin / 'plugin.yaml').is_file() else None
+
+    saved_backup = None
+    if backup_dir is not None:
+        raw_backup = Path(backup_dir)
+        if raw_backup.is_symlink():
+            raise KitError('backup directory cannot be a symlink')
+        saved_backup = raw_backup.resolve()
+        if saved_backup.is_relative_to(plugins_dir.resolve()):
+            raise KitError('backup directory must stay outside plugins/')
+        if saved_backup.exists() and (not saved_backup.is_dir() or any(saved_backup.iterdir())):
+            raise KitError('backup directory must be empty')
+
+    with tempfile.TemporaryDirectory(prefix='adeptory-upgrade-') as work:
+        work_path = Path(work)
+        backup_snapshot = saved_backup if saved_backup is not None else (work_path / 'backup')
+        if saved_backup is not None and saved_backup.exists():
+            saved_backup.rmdir()
+        shutil.copytree(target_plugin, backup_snapshot)
+
+        staged = work_path / 'staged'
+        staged.mkdir()
+        for source in source_files:
+            copy = staged / source.relative_to(plugin_root)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, copy)
+
+        preserved_starter = []
+        for name in STARTER_PRESERVED_NAMES:
+            existing = backup_snapshot / name
+            if existing.is_file():
+                shutil.copy2(existing, staged / name)
+                preserved_starter.append(name)
+            elif existing.is_dir():
+                shutil.copytree(existing, staged / name)
+                preserved_starter.append(name)
+
+        try:
+            shutil.rmtree(target_plugin)
+            shutil.copytree(staged, target_plugin)
+            _verify_upgraded_plugin(profile_home, target_plugin)
+        except Exception as exc:
+            if target_plugin.exists():
+                shutil.rmtree(target_plugin)
+            shutil.copytree(backup_snapshot, target_plugin)
+            raise KitError(f'plugin upgrade failed verification and was rolled back: {exc}') from exc
+
+    return {
+        'profile_root': str(profile_home),
+        'plugin_dir': str(target_plugin),
+        'previous_version': previous_version,
+        'version': new_version,
+        'upgraded_files': len(source_files),
+        'preserved_starter': preserved_starter,
+        'verified': True,
+        'rolled_back': False,
+        'backup_path': str(saved_backup) if saved_backup is not None else None,
+    }
 
 
 def _profile_home(name):
@@ -129,14 +363,8 @@ def prepare(store, library, kit_id, profile_name, host_settings=None):
     shutil.copy2(destination / 'runtime' / 'SOUL.md', destination / 'SOUL.md')
     plugin_root = Path(__file__).resolve().parents[1]
     target = destination / 'plugins' / 'adeptory'
-    files = [plugin_root / p for p in ('__init__.py', 'plugin.yaml', 'README.md')]
-    if (plugin_root / 'LICENSE').is_file():
-        files.append(plugin_root / 'LICENSE')
-    for folder in ('core', 'adapter_hermes', 'skills', 'docs'):
-        files += [p for p in (plugin_root / folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts]
+    files = _plugin_code_files(plugin_root)
     for source in files:
-        if source.is_symlink() or not source.resolve().is_relative_to(plugin_root):
-            raise ValueError('plugin bundle contains an escaping source path')
         copy = target / source.relative_to(plugin_root)
         copy.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, copy)
@@ -163,7 +391,7 @@ def prepare(store, library, kit_id, profile_name, host_settings=None):
         if selection:
             config['model'] = selection
     (destination / 'config.yaml').write_text(yaml.safe_dump(config), encoding='utf8')
-    manifest = {'name': profile_name, 'version': '0.2.0', 'description': kit.goal,
+    manifest = {'name': profile_name, 'version': plugin_version(plugin_root), 'description': kit.goal,
                 'hermes_requires': '>=0.23.1',
                 'distribution_owned': ['SOUL.md', 'config.yaml', 'plugins']}
     (destination / 'distribution.yaml').write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf8')

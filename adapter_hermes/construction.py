@@ -348,7 +348,7 @@ class Construction:
                                          if q['id'] == prepared['question_id']), {})
                 if (answer is not None and kit.version == prepared['version']
                         and current_question.get('question') == prepared['question']
-                        and self.builder.library.fingerprint(kit_id) == prepared['fingerprint']):
+                        and self.builder.library.matches_fingerprint(kit_id, prepared['fingerprint'])):
                     plan = self.builder.plans.read(kit_id)
                     question = next(q for q in plan['questions'] if q['id'] == prepared['question_id'])
                     question['resolution'] = {'answer': answer, 'origin': 'native-user-response',
