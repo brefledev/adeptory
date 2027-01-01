@@ -182,10 +182,12 @@ def _content(kit):
 
 
 class KitStore:
-    def __init__(self, root):
+    def __init__(self, root, *, readonly=False):
         self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._path("kits").mkdir(exist_ok=True)
+        self.readonly = bool(readonly)
+        if not self.readonly:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self._path("kits").mkdir(exist_ok=True)
         self._cache_lock = threading.RLock()
         self._validated_kit = None
         self._lock_thread = threading.RLock()
@@ -194,7 +196,7 @@ class KitStore:
     def _path(self, *parts):
         path = self.root.joinpath(*parts)
         if not path.resolve().is_relative_to(self.root):
-            raise KitError("storage path escapes plugin data root")
+            raise KitError("storage path escapes data root")
         return path
 
     def _kit_path(self, kit_id):
@@ -293,12 +295,18 @@ class KitStore:
             self._validated_kit = (kit_id, raw)
         return kit
 
-    def save(self, kit):
+    def save(self, kit, *, allow_adoption_carryover=True, author_transport=None):
+        if self.readonly:
+            raise KitError("kit store is open in read-only mode")
         content = deepcopy(kit)
         content.adoption = AdoptionRecord()
         errors = validate_kit(content)
         if errors:
             raise KitError("invalid kit: " + "; ".join(errors))
+        carryover_permitted = bool(allow_adoption_carryover)
+        if author_transport is not None:
+            from .transport_policy import allows_adoption_carryover
+            carryover_permitted = carryover_permitted and allows_adoption_carryover(author_transport)
         kit = deepcopy(kit)
         with self._lock():
             path = self._kit_path(kit.id)
@@ -319,7 +327,8 @@ class KitStore:
                     kit.adoption = AdoptionRecord()
                     previous_scope = {key: value for key, value in previous.scope.items() if key != 'library_fingerprint'}
                     current_scope = {key: value for key, value in kit.scope.items() if key != 'library_fingerprint'}
-                    if (previous.adoption.status == 'adopted'
+                    if (carryover_permitted
+                            and previous.adoption.status == 'adopted'
                             and previous.adoption.origin == 'verified-user-build-request'
                             and previous.goal == kit.goal and previous.subject == kit.subject
                             and previous_scope == current_scope):
@@ -340,15 +349,22 @@ class KitStore:
         return kit
 
     def sync_capability_roadmap(self, kit_id):
+        if self.readonly:
+            return None
         library = getattr(self, 'library', None)
         if library is not None:
             with library.lock:
                 return library.write_capability_roadmap(self.load(kit_id))
 
     def list(self):
-        return [self.load(path.name) for path in sorted(self._path("kits").iterdir()) if path.is_dir()]
+        kits_dir = self._path("kits")
+        if not kits_dir.is_dir():
+            return []
+        return [self.load(path.name) for path in sorted(kits_dir.iterdir()) if path.is_dir()]
 
     def adopt(self, kit_id, *, origin, actor, choices=None, fixture_harness=False):
+        if self.readonly:
+            raise KitError("kit store is open in read-only mode")
         if origin not in ("verified-user-command", "verified-user-build-request") and not (origin == "fixture-harness" and fixture_harness is True):
             raise KitError("adoption requires a verified user command or isolated fixture harness")
         if not isinstance(actor, str) or not actor.strip():

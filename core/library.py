@@ -99,7 +99,7 @@ def required_text(data, *keys):
 
 
 class KnowledgeLibrary:
-    """A library belongs to one Hermes profile; searches stay inside one specialist."""
+    """A library belongs to one workspace or profile; searches stay inside one specialist."""
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.lock = _writer_lock(self.root)
