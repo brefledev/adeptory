@@ -244,9 +244,7 @@ class Runtime:
         kit = self.store.load(state["kit_id"])
         if not is_adopted(kit):
             raise KitError("mounted kit version requires renewed adoption")
-        library_status = self.library.status(kit.id)
-        if (kit.scope.get('library_fingerprint') or library_status['documents'] or library_status['entries']) and (
-                kit.scope.get('library_fingerprint') != self.library.fingerprint(kit.id)):
+        if not self.library.matches_fingerprint(kit.id, kit.scope.get('library_fingerprint')):
             raise KitError('specialist library changed; review and activate the current guidance')
         if state["subject"] != kit.subject:
             raise KitError("mounted subject differs from current kit")

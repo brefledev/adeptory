@@ -96,14 +96,37 @@ class KnowledgeLibrary:
         self.root = Path(root).resolve()
         self.lock = _writer_lock(self.root)
         self.on_change = None
+        self._cache_lock = threading.RLock()
+        self._verified_manifest = None
 
     def fingerprint(self, kit_id):
-        state = self.state(kit_id)
+        return self._fingerprint(self.state(kit_id))
+
+    @staticmethod
+    def _fingerprint(state):
         ignored = {'captured_at', 'retrieved_at', 'updated_at', 'receipt', 'revision'}
         content = {key: {identity: {k: v for k, v in record.items() if k not in ignored}
                          for identity, record in state[key].items()}
                    for key in ('documents', 'entries')}
         return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode('utf8')).hexdigest()
+
+    def matches_fingerprint(self, kit_id, expected):
+        """Check the current file on every hook, reusing only an identical verified snapshot."""
+        raw = self._manifest_bytes(kit_id)
+        key = (kit_id, expected, raw)
+        with self._cache_lock:
+            if key == self._verified_manifest:
+                return True
+        state = self._decode_manifest(kit_id, raw)
+        # Preserve source metadata validation on a new snapshot. Search and read
+        # still compute time-dependent review dates at the time of use.
+        self._coverage(kit_id, state)
+        if expected or state['documents'] or state['entries']:
+            if expected != self._fingerprint(state):
+                return False
+        with self._cache_lock:
+            self._verified_manifest = key
+        return True
 
     def directory(self, kit_id):
         path = self.root / valid_id(kit_id)
@@ -111,10 +134,20 @@ class KnowledgeLibrary:
             raise KitError('library path escapes profile')
         return path
 
-    def state(self, kit_id):
+    def _manifest_bytes(self, kit_id):
         path = self.directory(kit_id) / 'manifest.json'
-        return json.loads(path.read_text(encoding='utf8')) if path.exists() else {
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _decode_manifest(kit_id, raw):
+        return json.loads(raw.decode('utf8')) if raw is not None else {
             'schema_version': 1, 'kit_id': kit_id, 'documents': {}, 'entries': {}}
+
+    def state(self, kit_id):
+        return self._decode_manifest(kit_id, self._manifest_bytes(kit_id))
 
     def _save(self, kit_id, state, changed=None):
         base = self.directory(kit_id)

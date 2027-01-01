@@ -6,10 +6,13 @@ import multiprocessing
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 from core.kitstore import KitStore, kit_from_dict, validate_kit
 from core.model import Kit, KitError, AdoptionRecord
+from tests.unit.test_provenance import researched_kit
 
 
 def exit_while_locked(root, ready, release):
@@ -30,6 +33,52 @@ class KitStoreTests(unittest.TestCase):
     def test_round_trip_and_listing(self):
         self.assertEqual(self.store.load("example"), self.kit)
         self.assertEqual([kit.id for kit in self.store.list()], ["example"])
+
+    def test_repeated_loads_share_validation_and_keep_mutable_records_independent(self):
+        kit = self.store.save(researched_kit())
+        with patch('core.kitstore.validate_kit', wraps=validate_kit) as validate:
+            for _ in range(3):
+                loaded = self.store.load(kit.id)
+                self.assertEqual(loaded, kit)
+                loaded.claims[0].review['passage_checks'].clear()
+                loaded.adoption.choices['test'] = True
+            self.assertEqual(validate.call_count, 1)
+
+    def test_repeated_load_revalidates_replaced_file_with_same_size_and_timestamp(self):
+        path = self.store._kit_path(self.kit.id)
+        self.store.load(self.kit.id)
+        before = path.stat()
+        raw = path.read_bytes().replace(b'"schema_version": 1', b'"schema_version": 9')
+        path.write_bytes(raw)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        for _ in range(2):
+            with self.assertRaisesRegex(KitError, "schema_version"):
+                self.store.load(self.kit.id)
+
+    def test_concurrent_loads_share_cache_safely_and_isolate_mutations(self):
+        kit = self.store.save(researched_kit())
+        errors = []
+        barrier = threading.Barrier(8)
+
+        def worker(index):
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(15):
+                    loaded = self.store.load(kit.id)
+                    if loaded.id != kit.id or len(loaded.claims) != len(kit.claims):
+                        raise AssertionError("corrupted kit load")
+                    loaded.claims[0].review["passage_checks"].clear()
+                    loaded.adoption.choices[f"thread-{index}"] = index
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.store.load(kit.id), kit)
 
     def test_live_writer_excludes_changes_until_abrupt_exit(self):
         context = multiprocessing.get_context("spawn")

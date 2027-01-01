@@ -12,6 +12,10 @@ python -m unittest discover -s tests -v
 
 The synthetic fixtures exercise package records, source attribution, library retrieval, construction readiness, native controls, request preservation, and profile delivery. Their assertions establish the cases they execute. A real model run establishes its own observed behavior.
 
+## Measure mounted specialist overhead
+
+Run `python -m tests.benchmark_runtime` from the repository root. The benchmark creates temporary profiles with 25 reviewed claims and libraries of 10, 100, and 250 documents, each with four entries. It times both hooks around a simulated file read and measures context preparation separately. Each measurement reports its first call and the median of 25 repeats. The timings exclude profile setup, host tool execution, downloads, and model requests.
+
 ## Run the catalog check
 
 Run the same validator used for catalog submissions.

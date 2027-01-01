@@ -2,6 +2,7 @@
 import multiprocessing
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -140,12 +141,51 @@ class LibraryConsistencyTests(unittest.TestCase):
         self.assertEqual(top['dependencies_context'][0]['dependencies_context'][0]
                          ['source_states'][0]['freshness'], 'review-due')
 
+    def test_manifest_verification_requires_the_current_kit_fingerprint(self):
+        kit_id = self.kit.id
+        self.assertTrue(self.library.matches_fingerprint(kit_id, None))
+        self.library.document(kit_id, document('rule'))
+        self.assertFalse(self.library.matches_fingerprint(kit_id, None))
+        expected = self.store.load(kit_id).scope['library_fingerprint']
+        self.assertTrue(self.library.matches_fingerprint(kit_id, expected))
+        self.assertFalse(self.library.matches_fingerprint(kit_id, 'wrong-fingerprint'))
+        self.assertFalse(self.library.matches_fingerprint(kit_id, None))
+        self.library.document(kit_id, document('rule', retrieved_at='2026-12-01'))
+        self.assertTrue(self.library.matches_fingerprint(kit_id, expected))
+
+    def test_concurrent_fingerprint_checks_remain_thread_safe(self):
+        kit_id = self.kit.id
+        self.library.document(kit_id, document('rule'))
+        expected = self.store.load(kit_id).scope['library_fingerprint']
+        errors = []
+        barrier = threading.Barrier(8)
+
+        def worker(index):
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(20):
+                    if index % 2 == 0:
+                        if not self.library.matches_fingerprint(kit_id, expected):
+                            raise AssertionError('expected fingerprint to match')
+                    else:
+                        if self.library.matches_fingerprint(kit_id, 'wrong-fingerprint'):
+                            raise AssertionError('expected mismatched fingerprint to fail')
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+
     def test_search_reads_one_manifest_for_matches_and_coverage(self):
         self.dependency_chain(review_after='2000-01-01T00:00:00Z')
         kit_id = self.kit.id
         manifest = self.library.directory(kit_id) / 'manifest.json'
-        read_text = Path.read_text
-        with patch.object(Path, 'read_text', autospec=True, side_effect=read_text) as reads:
+        open_file = Path.open
+        with patch.object(Path, 'open', autospec=True, side_effect=open_file) as reads:
             result = self.library.search(kit_id, 'procedure', limit=3)
 
         self.assertEqual({item['id'] for item in result['matches']}, {'leaf', 'middle', 'top'})

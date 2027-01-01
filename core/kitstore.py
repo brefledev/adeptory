@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 
 from .model import (AdoptionRecord, Claim, Kit, KitError, SCHEMA_VERSION,
                     SourceRecord, ToolCapability, WorkflowStep, valid_id)
@@ -29,15 +30,20 @@ def _record(cls, data):
     return cls(**deepcopy(data))
 
 
-def kit_from_dict(data: dict) -> Kit:
-    kit = _record(Kit, data)
+def _kit_records(data, record):
+    kit = record(Kit, data)
     for name, cls in (("sources", SourceRecord), ("claims", Claim),
                       ("workflow", WorkflowStep), ("capabilities", ToolCapability)):
         records = getattr(kit, name)
         if not isinstance(records, list):
             raise KitError(f"{name} must be a list")
-        setattr(kit, name, [_record(cls, record) for record in records])
-    kit.adoption = _record(AdoptionRecord, kit.adoption)
+        setattr(kit, name, [record(cls, item) for item in records])
+    kit.adoption = record(AdoptionRecord, kit.adoption)
+    return kit
+
+
+def kit_from_dict(data: dict) -> Kit:
+    kit = _kit_records(data, _record)
     errors = validate_kit(kit)
     if errors:
         raise KitError("invalid kit: " + "; ".join(errors))
@@ -180,6 +186,8 @@ class KitStore:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._path("kits").mkdir(exist_ok=True)
+        self._cache_lock = threading.RLock()
+        self._validated_kit = None
 
     def _path(self, *parts):
         path = self.root.joinpath(*parts)
@@ -245,12 +253,21 @@ class KitStore:
     def load(self, kit_id):
         path = self._kit_path(kit_id)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            raw = path.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
         except (OSError, ValueError) as exc:
             raise KitError(f"cannot load kit {kit_id}: {exc}") from exc
+        # Only reuse validation for identical bytes. Every caller owns fresh
+        # records, including all nested lists and dictionaries from json.loads.
+        with self._cache_lock:
+            validated = self._validated_kit == (kit_id, raw)
+        if validated:
+            return _kit_records(data, lambda cls, item: cls(**item))
         kit = kit_from_dict(data)
         if kit.id != kit_id:
             raise KitError("stored kit identity differs from requested identity")
+        with self._cache_lock:
+            self._validated_kit = (kit_id, raw)
         return kit
 
     def save(self, kit):
