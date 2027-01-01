@@ -190,6 +190,104 @@ class HermesProfileUpgradeTests(unittest.TestCase):
         self.assertTrue((backup_dir / "plugin.yaml").is_file())
         self.assertEqual(plugin_version(backup_dir), "0.1.9")
 
+    def test_upgrade_profile_rolls_back_on_keyboard_interrupt(self):
+        from unittest.mock import patch
+        import adapter_hermes.profile_bundle as profile_bundle
+
+        before_outside = self._snapshot_outside_plugin()
+        before_plugin = {
+            p.relative_to(self.plugin_dir): p.read_bytes()
+            for p in sorted(self.plugin_dir.rglob("*"))
+            if p.is_file()
+        }
+        source_repo = self.root / "interrupt-repo"
+        self._copy_repo(REPO_ROOT, source_repo)
+        (source_repo / "plugin.yaml").write_text(
+            (source_repo / "plugin.yaml").read_text(encoding="utf8").replace("version: 0.2.0", "version: 0.5.0"),
+            encoding="utf8",
+        )
+
+        with patch.object(profile_bundle, "_verify_upgraded_plugin", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                upgrade_profile(self.profile, source_repo=source_repo)
+
+        after_plugin = {
+            p.relative_to(self.plugin_dir): p.read_bytes()
+            for p in sorted(self.plugin_dir.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(before_plugin, after_plugin)
+        self.assertEqual(plugin_version(self.plugin_dir), "0.1.9")
+        self.assertTrue((self.plugin_dir / "core" / "stale_helper.py").is_file())
+        self.assertEqual(before_outside, self._snapshot_outside_plugin())
+
+    def test_upgrade_profile_rejects_broken_core_tools_even_when_core_on_sys_path(self):
+        import os
+        import subprocess
+        import sys
+        from unittest.mock import patch
+
+        before_plugin = {
+            p.relative_to(self.plugin_dir): p.read_bytes()
+            for p in sorted(self.plugin_dir.rglob("*"))
+            if p.is_file()
+        }
+        # Put a working core package (including core/tools.py) into a user-site dir on sys.path
+        user_base = self.root / "user-site-base"
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_dir = user_base / "lib" / py_ver / "site-packages"
+        shutil.copytree(
+            REPO_ROOT / "core",
+            site_dir / "core",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        (site_dir / "core" / "tools.py").write_text("VALID_SITE_TOOLS = True\n", encoding="utf8")
+
+        env = {**os.environ, "PYTHONUSERBASE": str(user_base)}
+        env.pop("PYTHONPATH", None)
+        probe = subprocess.run(
+            [sys.executable, "-c", "import core.tools; assert core.tools.VALID_SITE_TOOLS"],
+            cwd=str(self.root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        broken_repo = self.root / "broken-tools-repo"
+        self._copy_repo(REPO_ROOT, broken_repo)
+        (broken_repo / "plugin.yaml").write_text(
+            (broken_repo / "plugin.yaml").read_text(encoding="utf8").replace("version: 0.2.0", "version: 0.6.0"),
+            encoding="utf8",
+        )
+        (broken_repo / "core" / "tools.py").write_text(
+            "from nonexistent_upgrade_dep import broken\n",
+            encoding="utf8",
+        )
+
+        with patch.dict(os.environ, {"PYTHONUSERBASE": str(user_base)}):
+            with self.assertRaisesRegex(KitError, "rolled back"):
+                upgrade_profile(self.profile, source_repo=broken_repo)
+
+            # Also break core/kitstore.py with an ImportError that previously fell back to site-packages/core
+            broken_fallback_repo = self.root / "broken-fallback-repo"
+            self._copy_repo(REPO_ROOT, broken_fallback_repo)
+            (broken_fallback_repo / "core" / "kitstore.py").write_text(
+                "from nonexistent_upgrade_dep import broken\n",
+                encoding="utf8",
+            )
+            with self.assertRaisesRegex(KitError, "rolled back"):
+                upgrade_profile(self.profile, source_repo=broken_fallback_repo)
+
+        after_plugin = {
+            p.relative_to(self.plugin_dir): p.read_bytes()
+            for p in sorted(self.plugin_dir.rglob("*"))
+            if p.is_file()
+        }
+        self.assertEqual(before_plugin, after_plugin)
+        self.assertEqual(plugin_version(self.plugin_dir), "0.1.9")
+
 
 if __name__ == "__main__":
     unittest.main()

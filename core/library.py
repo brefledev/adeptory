@@ -107,7 +107,6 @@ class KnowledgeLibrary:
         self._verified_manifest = None
         self._cached_fingerprint = None
         self._root_index_cache = {}
-        self._root_index_text = None
 
     def fingerprint(self, kit_id):
         raw = self._manifest_bytes(kit_id)
@@ -231,10 +230,9 @@ class KnowledgeLibrary:
                         f"{len(state['documents'])} sources, {len(state['entries'])} knowledge entries")
         current_manifest = self.directory(kit_id) / 'manifest.json'
         try:
-            current_stat = current_manifest.stat()
-            current_sig = (current_stat.st_mtime_ns, current_stat.st_size)
+            current_hash = hashlib.sha256(current_manifest.read_bytes()).digest()
         except OSError:
-            current_sig = None
+            current_hash = None
         entries = []
         seen = set()
         if self.root.is_dir():
@@ -243,44 +241,50 @@ class KnowledgeLibrary:
                               key=lambda item: item.name)
         else:
             dirs = []
-        for item in dirs:
-            name = item.name
-            if name == kit_id:
-                entries.append((name, current_line))
+        with self._cache_lock:
+            for item in dirs:
+                name = item.name
+                if name == kit_id:
+                    entries.append((name, current_line))
+                    seen.add(name)
+                    if current_hash is not None:
+                        self._root_index_cache[name] = (current_hash, current_line)
+                    continue
+                manifest = Path(item.path) / 'manifest.json'
+                if manifest.is_symlink() or not manifest.is_file():
+                    continue
+                if not manifest.resolve().is_relative_to(self.root):
+                    continue
                 seen.add(name)
-                if current_sig is not None:
-                    self._root_index_cache[name] = (*current_sig, current_line)
-                continue
-            manifest = Path(item.path) / 'manifest.json'
-            if manifest.is_symlink() or not manifest.is_file():
-                continue
-            if not manifest.resolve().is_relative_to(self.root):
-                continue
-            seen.add(name)
-            try:
-                stat = manifest.stat()
-                sig = (stat.st_mtime_ns, stat.st_size)
-            except OSError:
-                continue
-            cached = self._root_index_cache.get(name)
-            if cached is not None and cached[:2] == sig:
-                entries.append((name, cached[2]))
-                continue
-            other = json.loads(manifest.read_text(encoding='utf8'))
-            line = (f"- [{other.get('goal', other['kit_id'])}]({other['kit_id']}/_index.md) — "
-                    f"{len(other['documents'])} sources, {len(other['entries'])} knowledge entries")
-            self._root_index_cache[name] = (*sig, line)
-            entries.append((name, line))
-        for stale in set(self._root_index_cache) - seen:
-            self._root_index_cache.pop(stale, None)
+                try:
+                    raw = manifest.read_bytes()
+                except OSError:
+                    continue
+                digest = hashlib.sha256(raw).digest()
+                cached = self._root_index_cache.get(name)
+                if cached is not None and cached[0] == digest:
+                    entries.append((name, cached[1]))
+                    continue
+                other = json.loads(raw.decode('utf8'))
+                line = (f"- [{other.get('goal', other['kit_id'])}]({other['kit_id']}/_index.md) — "
+                        f"{len(other['documents'])} sources, {len(other['entries'])} knowledge entries")
+                self._root_index_cache[name] = (digest, line)
+                entries.append((name, line))
+            for stale in set(self._root_index_cache) - seen:
+                self._root_index_cache.pop(stale, None)
         navigation = ['# Profile library', '',
                       'Each specialist owns its source-backed knowledge and maintenance record.', '']
         navigation.extend(line for _name, line in entries)
-        rendered = '\n'.join(navigation) + '\n'
+        rendered_bytes = ('\n'.join(navigation) + '\n').encode('utf8')
         index_path = self.root / '_index.md'
-        if self._root_index_text != rendered or not index_path.is_file():
-            index_path.write_text(rendered, encoding='utf8')
-            self._root_index_text = rendered
+        if index_path.is_symlink():
+            raise KitError('library index cannot be redirected')
+        try:
+            existing = index_path.read_bytes()
+        except FileNotFoundError:
+            existing = None
+        if existing != rendered_bytes:
+            index_path.write_bytes(rendered_bytes)
 
     def initialize(self, kit_id, goal, subject):
         with self.lock:

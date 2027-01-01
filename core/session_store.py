@@ -56,21 +56,39 @@ class SessionStore:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def load(self, session_id):
+    @staticmethod
+    def _decode(raw):
+        if raw is None:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise KitError(f"cannot load session state: {exc}") from exc
+        if not isinstance(data, dict):
+            raise KitError("session state must be a JSON object")
+        version = data.get("schema_version", SESSION_SCHEMA_VERSION)
+        if type(version) is not int or version != SESSION_SCHEMA_VERSION:
+            raise KitError(f"unsupported session schema_version: {version}")
+        return {key: deepcopy(data[key]) for key in PERSISTED_SESSION_FIELDS if key in data}
+
+    def read_bytes(self, session_id):
         path = self._path(session_id)
         with self._lock:
-            if not path.exists():
-                return {}
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
+                return path.read_bytes()
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
                 raise KitError(f"cannot load session state: {exc}") from exc
-            if not isinstance(data, dict):
-                raise KitError("session state must be a JSON object")
-            version = data.get("schema_version", SESSION_SCHEMA_VERSION)
-            if type(version) is not int or version != SESSION_SCHEMA_VERSION:
-                raise KitError(f"unsupported session schema_version: {version}")
-            return {key: deepcopy(data[key]) for key in PERSISTED_SESSION_FIELDS if key in data}
+
+    def load_if_changed(self, session_id, last_raw):
+        raw = self.read_bytes(session_id)
+        if raw == last_raw:
+            return False, last_raw, None
+        return True, raw, self._decode(raw)
+
+    def load(self, session_id):
+        return self._decode(self.read_bytes(session_id))
 
     def save(self, session_id, state):
         if not isinstance(state, dict):

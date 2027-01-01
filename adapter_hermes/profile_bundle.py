@@ -72,11 +72,26 @@ def _plugin_code_files(plugin_root):
 
 def _verify_upgraded_plugin(profile_home, target_plugin):
     script = """
-import importlib.util, json, sys, tempfile, types
+import importlib, importlib.util, json, sys, tempfile, types
 from pathlib import Path
 
 target = Path(sys.argv[1]).resolve()
 profile = Path(sys.argv[2]).resolve()
+
+class _IsolatedPluginImportGuard:
+    def find_spec(self, fullname, path=None, target=None):
+        top = fullname.split('.', 1)[0]
+        if top in ('core', 'adapter_hermes'):
+            raise ModuleNotFoundError(
+                f'blocked non-isolated top-level import during plugin verification: {fullname}'
+            )
+        return None
+
+for loaded in list(sys.modules):
+    if loaded.split('.', 1)[0] in ('core', 'adapter_hermes'):
+        sys.modules.pop(loaded, None)
+sys.meta_path.insert(0, _IsolatedPluginImportGuard())
+
 spec = importlib.util.spec_from_file_location(
     'adeptory_upgrade_verify',
     target / '__init__.py',
@@ -89,6 +104,15 @@ sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 if not callable(getattr(module, 'register', None)):
     raise RuntimeError('upgraded plugin does not expose register()')
+
+for pkg in ('core', 'adapter_hermes'):
+    pkg_dir = target / pkg
+    if pkg_dir.is_dir():
+        for py_file in sorted(pkg_dir.glob('*.py')):
+            if py_file.name == '__init__.py':
+                importlib.import_module(f'adeptory_upgrade_verify.{pkg}')
+            else:
+                importlib.import_module(f'adeptory_upgrade_verify.{pkg}.{py_file.stem}')
 
 class SmokeContext:
     def __init__(self):
@@ -140,6 +164,15 @@ if kits_dir.is_dir():
     for kit_file in sorted(kits_dir.glob('*/kit.json')):
         data = json.loads(kit_file.read_text(encoding='utf-8'))
         kitstore_mod.kit_from_dict(data)
+
+for mod_name, mod in list(sys.modules.items()):
+    top = mod_name.split('.', 1)[0]
+    if top in ('core', 'adapter_hermes'):
+        raise RuntimeError(f'non-isolated module loaded during verification: {mod_name}')
+    if top == 'adeptory_upgrade_verify' and mod is not None:
+        mod_file = getattr(mod, '__file__', None)
+        if mod_file is not None and not Path(mod_file).resolve().is_relative_to(target):
+            raise RuntimeError(f'module {mod_name} resolved outside upgraded plugin: {mod_file}')
 """
     env = {key: value for key, value in os.environ.items() if key != 'PYTHONPATH'}
     with tempfile.TemporaryDirectory(prefix='adeptory-upgrade-smoke-') as cwd:
@@ -230,11 +263,13 @@ def upgrade_profile(profile_root, source_repo=None, *, backup_dir=None):
             shutil.rmtree(target_plugin)
             shutil.copytree(staged, target_plugin)
             _verify_upgraded_plugin(profile_home, target_plugin)
-        except Exception as exc:
+        except BaseException as exc:
             if target_plugin.exists():
                 shutil.rmtree(target_plugin)
             shutil.copytree(backup_snapshot, target_plugin)
-            raise KitError(f'plugin upgrade failed verification and was rolled back: {exc}') from exc
+            if isinstance(exc, Exception):
+                raise KitError(f'plugin upgrade failed verification and was rolled back: {exc}') from exc
+            raise
 
     return {
         'profile_root': str(profile_home),

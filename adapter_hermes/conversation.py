@@ -29,7 +29,8 @@ def start_reply(ctx, profile_home, brief, *, session_id, session_key, platform, 
     if entry.get('allow_gateway_injection') is True:
         return False, 'Hermes could not start the AI response. Your full request is saved.'
     local_user = is_verified_local_dm(
-        platform=platform, source=source, session_id=session_id, session_key=session_key)
+        platform=platform, source=source, session_id=session_id, session_key=session_key,
+        profile_name=Path(profile_home).name)
     choose = getattr(ctx, 'ask_choice', None)
     if not local_user or not callable(choose):
         return False, 'Hermes needs permission for Adeptory to start AI replies. Your full request is saved.'

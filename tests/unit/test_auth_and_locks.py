@@ -124,6 +124,77 @@ class LocalDmAuthInvariantTests(unittest.TestCase):
         self.assertIn("error", attempt)
         self.assertEqual(self.runtime.store.load(kit_id).adoption.status, "proposed")
 
+    def test_runtime_command_validates_profile_home_name_for_direct_root(self):
+        direct_root = Path(self.temp.name) / "outer-dir" / "mid-dir" / "direct-profile"
+        direct_runtime = Runtime(direct_root)
+        kit = researched_kit()
+        kit.fixture = False
+        kit.capabilities = [ToolCapability(
+            "reader", "available", "Read synthetic input", ["file"], ["text"],
+            ["read"], [], "Compare output",
+        )]
+        direct_runtime.builder.propose(kit.to_dict())
+        complete_synthetic_construction(direct_runtime.builder, kit.id)
+
+        # Source claiming root.parent.parent.name ("outer-dir") must be rejected
+        wrong_source = self._local_source(chat_id="direct-chat", profile="outer-dir")
+        rejected = json.loads(direct_runtime.command(
+            f"--json activate {kit.id}",
+            session_id="direct-chat",
+            session_key="local:dm:direct-chat",
+            platform="local",
+            source=wrong_source,
+        ))
+        self.assertIn("error", rejected)
+
+        # Source matching self.profile_home.name ("direct-profile") must succeed
+        right_source = self._local_source(chat_id="direct-chat", profile="direct-profile")
+        accepted = json.loads(direct_runtime.command(
+            f"--json activate {kit.id}",
+            session_id="direct-chat",
+            session_key="local:dm:direct-chat",
+            platform="local",
+            source=right_source,
+        ))
+        self.assertEqual(accepted["mounted"], kit.id)
+
+    def test_conversation_start_reply_validates_profile_home_name(self):
+        from adapter_hermes.conversation import start_reply
+
+        profile_home = Path(self.temp.name) / "named-profile"
+        profile_home.mkdir(parents=True, exist_ok=True)
+        choices_prompted = []
+
+        class FakeCtx:
+            profile_name = "named-profile"
+
+            def inject_message(self, message, session_key=None):
+                return False
+
+            def ask_choice(self, prompt, options):
+                choices_prompted.append(prompt)
+                return "decline"
+
+        wrong_source = self._local_source(chat_id="reply-chat", profile="other-profile")
+        started, error = start_reply(
+            FakeCtx(), profile_home, "Build a helper",
+            session_id="reply-chat", session_key="local:dm:reply-chat",
+            platform="local", source=wrong_source,
+        )
+        self.assertFalse(started)
+        self.assertIn("permission", error)
+        self.assertEqual(choices_prompted, [])
+
+        right_source = self._local_source(chat_id="reply-chat", profile="named-profile")
+        started, error = start_reply(
+            FakeCtx(), profile_home, "Build a helper",
+            session_id="reply-chat", session_key="local:dm:reply-chat",
+            platform="local", source=right_source,
+        )
+        self.assertFalse(started)
+        self.assertIn("remain off", error)
+        self.assertEqual(len(choices_prompted), 1)
+
 
 class GlobalLockOrderingTests(unittest.TestCase):
     def setUp(self):

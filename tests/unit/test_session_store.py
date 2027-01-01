@@ -176,6 +176,73 @@ class RuntimeSessionPersistenceTests(unittest.TestCase):
         files = sorted(receipt_dirs[0].glob("*.json"))
         self.assertEqual(len(files), 5)
 
+    def test_stale_runtime_does_not_overwrite_newer_mount_on_receipt_save(self):
+        from unittest.mock import patch
+
+        _ready_kit(self.runtime, kit_id="first-kit")
+        other = Kit("other-kit", "Audit other records", "Other collection")
+        other.sources = [SourceRecord(
+            "guide", "https://example.test/other", "Other guide",
+            "2026-11-10", "Other values require explicit review.",
+            "Section 1", "host-web",
+        )]
+        other.claims = [Claim(
+            "other-values", "Flag other values for review.", ["guide"], "supported",
+            {"reviewer": "synthetic-reviewer", "reason": "Source states explicit review.",
+             "passage_checks": [{"source_id": "guide", "passage": other.sources[0].excerpt,
+                                 "reason": "Direct requirement."}]},
+        )]
+        other.workflow = [WorkflowStep(
+            "other-step", "Audit other values", "Ensure accuracy",
+            ["Audit log"], ["Ask when locked"], "first", "Review before write",
+            ["other-values"], ["other", "audit"],
+        )]
+        other.capabilities = [ToolCapability(
+            "reader", "available", "Read records", ["record"], ["report"],
+            ["read"], [], "Compare output",
+        )]
+        self.runtime.builder.propose(other.to_dict())
+        complete_synthetic_construction(self.runtime.builder, other.id)
+
+        old = Runtime(self.root)
+        new = Runtime(self.root)
+        ctx = _local_context("shared-chat")
+
+        # 1. old mounts first-kit, then new mounts other-kit on the same session
+        self.assertIn("Activated", old.command("activate first-kit", **ctx))
+        self.assertIn("Activated", new.command("activate other-kit", **ctx))
+
+        # old running pre_llm_call must sync to other-kit instead of overwriting disk with first-kit
+        result = old.pre_llm_call(session_id="shared-chat", user_message="audit other values")
+        self.assertIn("other-step", result["context"])
+        persisted = SessionStore(self.root).load("shared-chat")
+        self.assertEqual(persisted["kit_id"], "other-kit")
+        self.assertEqual(persisted["subject"], "Other collection")
+
+        # 2. Simulate mid-flight race: new mounts other-kit after old selects context for first-kit
+        #    but before old writes its receipt and saves session state.
+        self.assertIn("Activated", old.command("activate first-kit", **ctx))
+        import adapter_hermes.runtime as runtime_mod
+        orig_select = runtime_mod.select_context
+
+        def race_select(*args, **kwargs):
+            selected = orig_select(*args, **kwargs)
+            new.command("activate other-kit", **ctx)
+            return selected
+
+        receipt_dir = self.root / "receipts"
+        before_receipts = list(receipt_dir.rglob("*.json")) if receipt_dir.exists() else []
+        with patch.object(runtime_mod, "select_context", side_effect=race_select):
+            old.pre_llm_call(session_id="shared-chat", user_message="inspect missing values")
+
+        persisted_after = SessionStore(self.root).load("shared-chat")
+        self.assertEqual(persisted_after["kit_id"], "other-kit")
+        self.assertEqual(persisted_after["subject"], "Other collection")
+        self.assertNotIn("receipt", persisted_after)
+        self.assertEqual(old.sessions["shared-chat"]["kit_id"], "other-kit")
+        after_receipts = list(receipt_dir.rglob("*.json")) if receipt_dir.exists() else []
+        self.assertEqual(len(after_receipts), len(before_receipts))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,39 @@ class LibraryConsistencyTests(unittest.TestCase):
         self.assertEqual(result['coverage']['review_due'], ['rule'])
         self.assertEqual(sum(call.args[0] == manifest for call in reads.call_args_list), 1)
 
+    def test_alternating_independent_library_writers_keep_root_index_in_sync(self):
+        import os
+
+        lib1 = KnowledgeLibrary(self.library.root)
+        lib2 = KnowledgeLibrary(self.library.root)
+        index_path = self.library.root / '_index.md'
+
+        # Alternating First -> Second -> First across two independent instances
+        lib1.initialize(self.kit.id, 'First', 'Synthetic organization')
+        self.assertIn('[First](', index_path.read_text(encoding='utf8'))
+        lib2.initialize(self.kit.id, 'Second', 'Synthetic organization')
+        self.assertIn('[Second](', index_path.read_text(encoding='utf8'))
+        lib1.initialize(self.kit.id, 'First', 'Synthetic organization')
+        self.assertEqual(lib1.state(self.kit.id)['goal'], 'First')
+        root_text = index_path.read_text(encoding='utf8')
+        self.assertIn('[First](', root_text)
+        self.assertNotIn('[Second](', root_text)
+
+        # Sibling manifest changed by independent writer with identical size and mtime
+        sibling = self.builder.start('Alpha', 'Sibling subject')
+        lib1.document(self.kit.id, document('warm-sibling'))
+        self.assertIn('[Alpha](', index_path.read_text(encoding='utf8'))
+        sib_manifest = lib2.directory(sibling.id) / 'manifest.json'
+        before_stat = sib_manifest.stat()
+        lib2.initialize(sibling.id, 'Bravo', 'Sibling subject')
+        os.utime(sib_manifest, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+        self.assertEqual(sib_manifest.stat().st_size, before_stat.st_size)
+
+        lib1.document(self.kit.id, document('after-sibling', text='Trigger root index refresh'))
+        refreshed = index_path.read_text(encoding='utf8')
+        self.assertIn('[Bravo](', refreshed)
+        self.assertNotIn('[Alpha](', refreshed)
+
 
 if __name__ == '__main__':
     unittest.main()
