@@ -1,4 +1,5 @@
 """Portable workspace path resolution and package version lookup."""
+import importlib.metadata
 import os
 from pathlib import Path
 import re
@@ -7,7 +8,7 @@ from .model import KitError
 
 
 def package_version() -> str:
-    """Read the Adeptory version from plugin.yaml or pyproject.toml without external deps."""
+    """Read the Adeptory version from plugin.yaml, pyproject.toml, or installed wheel metadata."""
     repo_root = Path(__file__).resolve().parents[1]
     for candidate, pattern in (
         (repo_root / "plugin.yaml", r'(?m)^version:\s*[\'"]?([^\s\'"]+)[\'"]?\s*$'),
@@ -17,7 +18,10 @@ def package_version() -> str:
             match = re.search(pattern, candidate.read_text(encoding="utf-8"))
             if match:
                 return match.group(1)
-    return "0.2.0"
+    try:
+        return importlib.metadata.version("adeptory")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.2.0"
 
 
 def resolve_workspace(root=None, profile_root=None):

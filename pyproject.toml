@@ -25,3 +25,7 @@ adeptory-mcp = "core.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["core*", "adapter_hermes*"]
+
+[tool.setuptools.data-files]
+"share/adeptory/plugin" = ["__init__.py", "plugin.yaml", "README.md", "LICENSE"]
+"share/adeptory/plugin/skills/build" = ["skills/build/SKILL.md"]

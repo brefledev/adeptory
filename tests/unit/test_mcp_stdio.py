@@ -293,6 +293,251 @@ class McpStdioServerTests(unittest.TestCase):
         self.assertEqual(data["decision"], "ask")
         self.assertEqual(data["receipt_origin"], "self-reported")
 
+    def test_readonly_search_zero_writes_on_clean_chmod_readonly_empty_and_legacy_index(self):
+        import os
+        import sqlite3
+        import stat
+
+        # (a) Clean workspace with writer sqlite files removed -> read-only search must NOT recreate them
+        for lock_file in (
+            self.root / "library" / ".adeptory-writer.sqlite",
+            self.root / ".adeptory-kit-writer.sqlite",
+        ):
+            if lock_file.exists():
+                lock_file.unlink()
+
+        search_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "adeptory_library",
+                "arguments": {"operation": "search", "kit_id": "mcp-kit", "query": "missing field"},
+            },
+        }
+        responses, stderr = self._run_subprocess([search_req], extra_args=("--read-only",))
+        self.assertEqual(stderr, "")
+        self.assertFalse(responses[0]["result"]["isError"])
+        found = json.loads(responses[0]["result"]["content"][0]["text"])
+        self.assertEqual(found["matches"][0]["id"], "missing-field-procedure")
+        self.assertFalse((self.root / "library" / ".adeptory-writer.sqlite").exists())
+        self.assertFalse((self.root / ".adeptory-kit-writer.sqlite").exists())
+
+        # (b) chmod -R a-w write-protected workspace -> search, lookup, check, resources all work cleanly
+        all_paths = [self.root] + sorted(self.root.rglob("*"), reverse=True)
+        saved_modes = {p: stat.S_IMODE(p.stat().st_mode) for p in all_paths}
+
+        def restore_permissions():
+            for p in sorted(saved_modes, key=lambda item: len(item.parts)):
+                if p.exists():
+                    os.chmod(p, saved_modes[p] | 0o700 if p.is_dir() else saved_modes[p] | 0o600)
+
+        self.addCleanup(restore_permissions)
+        for p in all_paths:
+            os.chmod(p, saved_modes[p] & ~0o222)
+        try:
+            responses, stderr = self._run_subprocess([
+                search_req,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "adeptory_lookup", "arguments": {"kit_id": "mcp-kit"}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "adeptory_check",
+                            "arguments": {"action": {"operation": "delete", "asset": "/assets/logo.svg"}}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "resources/list"},
+            ], extra_args=("--read-only",))
+            self.assertEqual(stderr, "")
+            self.assertFalse(responses[0]["result"]["isError"])
+            self.assertFalse(responses[1]["result"]["isError"])
+            self.assertFalse(responses[2]["result"]["isError"])
+            self.assertIn("resources", responses[3]["result"])
+        finally:
+            restore_permissions()
+
+        # (c1) 0-byte empty index.sqlite -> in-memory fallback, zero bytes modified
+        index_path = self.root / "library" / "mcp-kit" / "index.sqlite"
+        index_path.write_bytes(b"")
+        responses, stderr = self._run_subprocess([search_req], extra_args=("--read-only",))
+        self.assertEqual(stderr, "")
+        self.assertFalse(responses[0]["result"]["isError"])
+        found = json.loads(responses[0]["result"]["content"][0]["text"])
+        self.assertEqual(found["matches"][0]["id"], "missing-field-procedure")
+        self.assertEqual(index_path.read_bytes(), b"")
+        self.assertFalse((self.root / "library" / ".adeptory-writer.sqlite").exists())
+
+        # (c2) Legacy 4-column index.sqlite (missing kind column) -> in-memory fallback, zero bytes modified
+        index_path.unlink()
+        db = sqlite3.connect(index_path)
+        db.execute("create virtual table knowledge using fts5(id UNINDEXED,title,aliases,body)")
+        db.commit()
+        db.close()
+        legacy_bytes = index_path.read_bytes()
+        responses, stderr = self._run_subprocess([search_req], extra_args=("--read-only",))
+        self.assertEqual(stderr, "")
+        self.assertFalse(responses[0]["result"]["isError"])
+        found = json.loads(responses[0]["result"]["content"][0]["text"])
+        self.assertEqual(found["matches"][0]["id"], "missing-field-procedure")
+        self.assertEqual(index_path.read_bytes(), legacy_bytes)
+        self.assertFalse((self.root / "library" / ".adeptory-writer.sqlite").exists())
+
+        # (d) Corrupt index.sqlite -> sqlite3.Error handled cleanly, server stays alive for ping
+        index_path.write_bytes(b"not a valid sqlite database header")
+        responses, _stderr = self._run_subprocess([
+            search_req,
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        ], extra_args=("--read-only",))
+        self.assertTrue(responses[0]["result"]["isError"])
+        self.assertEqual(responses[1]["result"], {})
+
+    def test_explicit_kit_id_check_preserves_kit_subject_when_other_kit_mounted(self):
+        # Mount default session to a different kit & subject
+        SessionStore(self.root).save("default", {"kit_id": "other-kit", "subject": "Other unrelated subject"})
+        responses, stderr = self._run_subprocess([
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "adeptory_check",
+                        "arguments": {"kit_id": "mcp-kit",
+                                      "action": {"operation": "delete", "asset": "/assets/logo.svg"}}}},
+        ], extra_args=("--read-only",))
+        self.assertEqual(stderr, "")
+        self.assertFalse(responses[0]["result"]["isError"])
+        checked = json.loads(responses[0]["result"]["content"][0]["text"])
+        self.assertEqual(checked["decision"], "ask")
+        self.assertIn("obs-logo", checked["observation_ids"])
+
+    def test_malformed_mcp_inputs_deep_recursion_and_internal_error_resilience(self):
+        # Malformed plan data / questions items return structured error, never AttributeError
+        responses, stderr = self._run_subprocess([
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "adeptory_build",
+                        "arguments": {"operation": "plan", "kit_id": "mcp-kit", "data": "not-a-dict"}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "adeptory_build",
+                        "arguments": {"operation": "plan", "kit_id": "mcp-kit",
+                                      "data": {"questions": ["not-a-dict"]}}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "adeptory_build",
+                        "arguments": {"operation": "plan", "kit_id": "mcp-kit",
+                                      "data": {"tasks": ["not-a-dict"]}}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "ping"},
+        ], extra_args=("--allow-writes",))
+        self.assertEqual(stderr, "")
+        for idx in (0, 1, 2):
+            self.assertTrue(responses[idx]["result"]["isError"])
+        self.assertEqual(responses[3]["result"], {})
+
+        # Deeply nested JSON triggering RecursionError -> Parse error -32700, server stays alive
+        deep = "[" * 200000 + "]" * 200000
+        responses, stderr = self._run_subprocess([
+            deep,
+            {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+        ])
+        self.assertEqual(responses[0]["error"]["code"], -32700)
+        self.assertEqual(responses[1]["result"], {})
+
+        # Unexpected exception in handle_message returns -32603 and server stays alive
+        server = AdeptoryMcpServer(root=self.root, allow_writes=False)
+        orig_handle = server.handle_message
+        calls = {"count": 0}
+
+        def flaky_handle(msg):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("unexpected failure")
+            return orig_handle(msg)
+
+        server.handle_message = flaky_handle
+        in_buf = io.BytesIO((
+            json.dumps({"jsonrpc": "2.0", "id": 10, "method": "ping"}) + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"}) + "\n"
+        ).encode("utf-8"))
+        out_buf = io.BytesIO()
+        err_buf = io.StringIO()
+        self.assertEqual(server.serve_stdio(stdin=in_buf, stdout=out_buf, stderr=err_buf), 0)
+        lines = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(lines[0]["id"], 10)
+        self.assertEqual(lines[0]["error"]["code"], -32603)
+        self.assertEqual(lines[1]["id"], 11)
+        self.assertEqual(lines[1]["result"], {})
+
+    def test_roadmap_resource_rejects_symlinks_in_list_and_read(self):
+        outside = Path(self.temp.name).resolve() / "secret-roadmap.json"
+        outside.write_text(json.dumps({"secret": "do-not-leak"}), encoding="utf-8")
+        roadmap = self.root / "library" / "mcp-kit" / "capability-roadmap.json"
+        if roadmap.exists() or roadmap.is_symlink():
+            roadmap.unlink()
+        try:
+            roadmap.symlink_to(outside)
+        except OSError as exc:
+            self.skipTest(str(exc))
+
+        responses, stderr = self._run_subprocess([
+            {"jsonrpc": "2.0", "id": 1, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/read",
+             "params": {"uri": "adeptory://kits/mcp-kit/roadmap"}},
+        ], extra_args=("--read-only",))
+        self.assertEqual(stderr, "")
+        uris = {r["uri"] for r in responses[0]["result"]["resources"]}
+        self.assertNotIn("adeptory://kits/mcp-kit/roadmap", uris)
+        self.assertIn("error", responses[1])
+        self.assertEqual(responses[1]["error"]["code"], -32002)
+
+    def test_arbitrary_http_header_order_invalid_content_length_and_jsonrpc_batches(self):
+        # 1. Content-Type before Content-Length, followed by negative/invalid Content-Length, followed by valid ping
+        ping1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+        ping2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8")
+        raw_stream = (
+            b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            + f"Content-Length: {len(ping1)}\r\n\r\n".encode("ascii")
+            + ping1
+            + b"Content-Length: -5\r\n\r\n"
+            + b"Content-Length: notanumber\r\n\r\n"
+            + f"Content-Length: {len(ping2)}\r\n\r\n".encode("ascii")
+            + ping2
+        )
+        proc = subprocess.run(
+            [sys.executable, "-m", "core.mcp_server", "--root", str(self.root), "--read-only"],
+            input=raw_stream,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        out_stream = io.BytesIO(proc.stdout)
+        parsed = []
+        while True:
+            text, _kind = AdeptoryMcpServer._read_framed_message(out_stream)
+            if text is None:
+                break
+            parsed.append(json.loads(text))
+        self.assertEqual(len(parsed), 4)
+        self.assertEqual(parsed[0], {"jsonrpc": "2.0", "id": 1, "result": {}})
+        self.assertEqual(parsed[1]["error"]["code"], -32700)
+        self.assertEqual(parsed[2]["error"]["code"], -32700)
+        self.assertEqual(parsed[3], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+        # 2. JSON-RPC 2.0 batch arrays (MCP 2025-03-26): mixed batch, notification-only batch, empty batch
+        batch_reqs = [
+            [
+                {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/list"},
+            ],
+            [{"jsonrpc": "2.0", "method": "notifications/initialized"}],
+            [],
+            {"jsonrpc": "2.0", "id": 12, "method": "ping"},
+        ]
+        responses, stderr = self._run_subprocess(batch_reqs, extra_args=("--read-only",))
+        self.assertEqual(stderr, "")
+        self.assertEqual(len(responses), 3)
+        self.assertIsInstance(responses[0], list)
+        self.assertEqual(len(responses[0]), 2)
+        self.assertEqual(responses[0][0], {"jsonrpc": "2.0", "id": 10, "result": {}})
+        self.assertEqual(responses[0][1]["id"], 11)
+        self.assertIn("tools", responses[0][1]["result"])
+        # Empty batch [] -> single -32600 Invalid Request
+        self.assertEqual(responses[1]["error"]["code"], -32600)
+        # Subsequent ping still succeeds
+        self.assertEqual(responses[2], {"jsonrpc": "2.0", "id": 12, "result": {}})
+
 
 if __name__ == "__main__":
     unittest.main()

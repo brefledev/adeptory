@@ -1,6 +1,8 @@
 """Pure-stdlib JSON-RPC 2.0 stdio MCP server for Adeptory."""
 import argparse
 import json
+import re
+import sqlite3
 import sys
 from urllib.parse import unquote
 
@@ -16,6 +18,13 @@ from .workspace import package_version, resolve_workspace
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+_HTTP_HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*\s*:")
+
+
+class _FramingError(ValueError):
+    def __init__(self, message, *, framing="content-length"):
+        super().__init__(message)
+        self.framing = framing
 
 
 def _jsonrpc_result(msg_id, result):
@@ -39,7 +48,7 @@ class AdeptoryMcpServer:
         self.transport = "mcp-controlled" if allow_writes else "mcp-readonly"
         self.default_session = default_session
         self.store = KitStore(self.data_root, readonly=not allow_writes)
-        self.library = KnowledgeLibrary(self.library_root)
+        self.library = KnowledgeLibrary(self.library_root, readonly=not allow_writes)
         self.builder = Builder(self.store, self.library, transport=self.transport)
         self.notes = NoteStore(self.data_root)
         self.session_store = SessionStore(self.data_root)
@@ -92,8 +101,14 @@ class AdeptoryMcpServer:
                 "description": f"Library status and index for {kit.subject}.",
                 "mimeType": "application/json",
             })
-            roadmap = self.library.directory(kit.id) / "capability-roadmap.json"
-            if roadmap.is_file():
+            kit_dir = self.library.directory(kit.id)
+            roadmap = kit_dir / "capability-roadmap.json"
+            if (
+                not kit_dir.is_symlink()
+                and not roadmap.is_symlink()
+                and roadmap.is_file()
+                and roadmap.resolve().is_relative_to(kit_dir.resolve())
+            ):
                 resources.append({
                     "uri": f"adeptory://kits/{kit.id}/roadmap",
                     "name": f"Capability roadmap for {kit.id}",
@@ -147,7 +162,14 @@ class AdeptoryMcpServer:
                     "entry_ids": sorted(state["entries"]),
                 }
             elif len(parts) == 3 and parts[2] == "roadmap":
-                roadmap_path = self.library.directory(kit.id) / "capability-roadmap.json"
+                kit_dir = self.library.directory(kit.id)
+                roadmap_path = kit_dir / "capability-roadmap.json"
+                if (
+                    kit_dir.is_symlink()
+                    or roadmap_path.is_symlink()
+                    or not roadmap_path.resolve().is_relative_to(kit_dir.resolve())
+                ):
+                    raise KitError("capability roadmap cannot be redirected")
                 if not roadmap_path.is_file():
                     raise KitError(f"capability roadmap not found for {kit.id}")
                 payload = json.loads(roadmap_path.read_text(encoding="utf-8"))
@@ -171,6 +193,22 @@ class AdeptoryMcpServer:
         }
 
     def handle_message(self, message):
+        if isinstance(message, list):
+            if not message:
+                return _jsonrpc_error(None, -32600, "Invalid Request")
+            responses = []
+            for item in message:
+                try:
+                    response = self._handle_single_message(item)
+                except Exception as exc:
+                    item_id = item.get("id") if isinstance(item, dict) and "id" in item else None
+                    response = _jsonrpc_error(item_id, -32603, f"Internal error: {exc}")
+                if response is not None:
+                    responses.append(response)
+            return responses if responses else None
+        return self._handle_single_message(message)
+
+    def _handle_single_message(self, message):
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _jsonrpc_error(None, -32600, "Invalid Request")
         method = message.get("method")
@@ -229,7 +267,7 @@ class AdeptoryMcpServer:
                     "content": [{"type": "text", "text": encode_json(result)}],
                     "isError": False,
                 })
-            except (KitError, ValueError, TypeError, KeyError, OSError) as exc:
+            except (KitError, ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
                 payload = {
                     "error": str(exc),
                     "status": "refused",
@@ -244,7 +282,7 @@ class AdeptoryMcpServer:
         if method == "resources/list":
             try:
                 return _jsonrpc_result(msg_id, {"resources": self.list_resources()})
-            except (KitError, ValueError, OSError) as exc:
+            except (KitError, ValueError, OSError, sqlite3.Error) as exc:
                 return _jsonrpc_error(msg_id, -32603, str(exc))
 
         if method == "resources/read":
@@ -253,14 +291,14 @@ class AdeptoryMcpServer:
                 return _jsonrpc_error(msg_id, -32602, "Invalid params: uri required")
             try:
                 return _jsonrpc_result(msg_id, self.read_resource(uri))
-            except (KitError, ValueError, OSError) as exc:
+            except (KitError, ValueError, OSError, sqlite3.Error) as exc:
                 return _jsonrpc_error(msg_id, -32002, str(exc))
 
         return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}")
 
     @staticmethod
     def _read_framed_message(stream):
-        """Read either newline-delimited JSON-RPC (MCP stdio spec) or Content-Length framed messages."""
+        """Read either newline-delimited JSON-RPC (MCP stdio spec) or HTTP header-framed messages."""
         while True:
             line = stream.readline()
             if not line:
@@ -269,12 +307,14 @@ class AdeptoryMcpServer:
             stripped = raw.strip()
             if not stripped:
                 continue
-            if stripped.lower().startswith("content-length:"):
-                length = int(stripped.split(":", 1)[1].strip())
+            if not stripped.startswith(("{", "[")) and _HTTP_HEADER_RE.match(stripped):
+                header_lines = [stripped]
+                # Drain all headers through the blank separator line before validating so
+                # invalid headers never corrupt subsequent stream framing.
                 while True:
                     header_line = stream.readline()
                     if not header_line:
-                        return None, None
+                        break
                     header_text = (
                         header_line.decode("utf-8")
                         if isinstance(header_line, (bytes, bytearray))
@@ -282,7 +322,35 @@ class AdeptoryMcpServer:
                     )
                     if not header_text.strip():
                         break
+                    header_lines.append(header_text.strip())
+                headers = {}
+                for entry in header_lines:
+                    if ":" not in entry:
+                        raise _FramingError(f"Malformed header: {entry}", framing="content-length")
+                    name, value = entry.split(":", 1)
+                    key = name.strip().lower()
+                    val = value.strip()
+                    if key == "content-length" and key in headers and headers[key] != val:
+                        raise _FramingError("Conflicting Content-Length headers", framing="content-length")
+                    headers[key] = val
+                raw_length = headers.get("content-length")
+                if raw_length is None:
+                    raise _FramingError("Missing Content-Length header", framing="content-length")
+                try:
+                    length = int(raw_length)
+                except ValueError as exc:
+                    raise _FramingError(
+                        f"Invalid Content-Length header: {raw_length}",
+                        framing="content-length",
+                    ) from exc
+                if length < 0:
+                    raise _FramingError(
+                        f"Negative Content-Length header: {length}",
+                        framing="content-length",
+                    )
                 body = stream.read(length)
+                if len(body) < length:
+                    return None, None
                 text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
                 return text, "content-length"
             return stripped, "newline"
@@ -314,6 +382,14 @@ class AdeptoryMcpServer:
         while True:
             try:
                 raw_text, framing = self._read_framed_message(in_stream)
+            except _FramingError as exc:
+                print(f"adeptory-mcp read error: {exc}", file=err_stream, flush=True)
+                self._write_framed_message(
+                    out_stream,
+                    _jsonrpc_error(None, -32700, f"Parse error: {exc}"),
+                    framing=exc.framing,
+                )
+                continue
             except (ValueError, OSError, UnicodeDecodeError) as exc:
                 print(f"adeptory-mcp read error: {exc}", file=err_stream, flush=True)
                 self._write_framed_message(
@@ -326,7 +402,7 @@ class AdeptoryMcpServer:
                 return 0
             try:
                 message = json.loads(raw_text)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 print(f"adeptory-mcp JSON parse error: {exc}", file=err_stream, flush=True)
                 self._write_framed_message(
                     out_stream,
@@ -334,7 +410,12 @@ class AdeptoryMcpServer:
                     framing=framing or "newline",
                 )
                 continue
-            response = self.handle_message(message)
+            try:
+                response = self.handle_message(message)
+            except Exception as exc:
+                print(f"adeptory-mcp internal error: {exc}", file=err_stream, flush=True)
+                msg_id = message.get("id") if isinstance(message, dict) and "id" in message else None
+                response = _jsonrpc_error(msg_id, -32603, f"Internal error: {exc}")
             if response is not None:
                 self._write_framed_message(out_stream, response, framing=framing or "newline")
 
@@ -356,7 +437,7 @@ def main(argv=None):
             default_session=args.session,
         )
         return server.serve_stdio()
-    except (KitError, ValueError, OSError) as exc:
+    except (KitError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"adeptory-mcp startup error: {exc}", file=sys.stderr, flush=True)
         return 2
 

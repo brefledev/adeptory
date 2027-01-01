@@ -93,7 +93,7 @@ def _export(data, kit_id, destination):
         return store.export(kit.id, destination)
 
 
-def _open_workspace(root_arg=None, profile_root=None):
+def _open_workspace(root_arg=None, profile_root=None, *, readonly=False):
     from .builder import Builder
     from .kitstore import KitStore
     from .library import KnowledgeLibrary
@@ -101,8 +101,8 @@ def _open_workspace(root_arg=None, profile_root=None):
     from .session_store import SessionStore
 
     data_root, library_root, home_root = resolve_workspace(root=root_arg, profile_root=profile_root)
-    store = KitStore(data_root)
-    library = KnowledgeLibrary(library_root)
+    store = KitStore(data_root, readonly=readonly)
+    library = KnowledgeLibrary(library_root, readonly=readonly)
     builder = Builder(store, library, transport="cli-human")
     notes = NoteStore(data_root)
     sessions = SessionStore(data_root)
@@ -238,7 +238,7 @@ def _run_doctor(root_arg=None, profile_root=None):
     kits_dir = data_root / "kits"
     if kits_dir.is_dir():
         store = KitStore(data_root, readonly=True)
-        library = KnowledgeLibrary(library_root)
+        library = KnowledgeLibrary(library_root, readonly=True)
         for path in sorted(kits_dir.iterdir()):
             if not path.is_dir():
                 continue
@@ -367,7 +367,7 @@ def _add_root_options(parser, *, with_session=False):
     parser.add_argument("--root", dest="root", help="Workspace root directory (or ADEPTORY_HOME)")
     parser.add_argument("--profile-root", dest="profile_root", help="Backwards-compatible alias for --root")
     if with_session:
-        parser.add_argument("--session", default="cli", help="Session ID for persisted review/mount state")
+        parser.add_argument("--session", default="default", help="Session ID for persisted review/mount state")
 
 
 def _build_parser():
@@ -472,8 +472,14 @@ def main(argv=None):
                 path = path / ("kit.json" if (path / "kit.json").is_file() else "kit.yaml")
             content = path.read_text(encoding="utf-8-sig")
             if path.suffix.lower() in {".yaml", ".yml"}:
-                import yaml
-                data = yaml.safe_load(content)
+                try:
+                    import yaml
+                    data = yaml.safe_load(content)
+                except ImportError:
+                    try:
+                        data = json.loads(content)
+                    except ValueError as exc:
+                        raise ValueError("validating non-JSON YAML requires PyYAML; install adeptory[yaml]") from exc
             else:
                 data = json.loads(content)
             kit = kit_from_dict(data)
@@ -496,7 +502,7 @@ def main(argv=None):
 
         elif args.command == "list":
             from .select import is_adopted
-            ws = _open_workspace(args.root, args.profile_root)
+            ws = _open_workspace(args.root, args.profile_root, readonly=True)
             session_state = ws["sessions"].load(args.session)
             kits = [
                 kit for kit in ws["store"].list()
@@ -553,7 +559,7 @@ def main(argv=None):
             }
 
         elif args.command == "why":
-            ws = _open_workspace(args.root, args.profile_root)
+            ws = _open_workspace(args.root, args.profile_root, readonly=True)
             state = ws["sessions"].load(args.session)
             receipt = state.get("receipt")
             result = (
@@ -647,7 +653,7 @@ def main(argv=None):
         elif args.command == "check":
             from .rules import check_consequences
             from .select import is_adopted
-            ws = _open_workspace(args.root, args.profile_root)
+            ws = _open_workspace(args.root, args.profile_root, readonly=True)
             state = ws["sessions"].load(args.session)
             kit_id = args.kit_id or state.get("kit_id")
             if not kit_id:
@@ -657,6 +663,8 @@ def main(argv=None):
                 raise ValueError("kit version requires renewed adoption")
             if not ws["library"].matches_fingerprint(kit.id, kit.scope.get("library_fingerprint")):
                 raise ValueError("specialist library changed; review and activate the current guidance")
+            if not args.kit_id and state.get("subject") != kit.subject:
+                raise ValueError("mounted subject differs from current kit")
             action = {"operation": args.operation, "asset": args.asset}
             observations = ws["notes"].relevant(kit.id, kit.subject, json.dumps(action))
             outcome = check_consequences(kit, action, observations)

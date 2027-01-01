@@ -212,6 +212,87 @@ class CliHumanControlPlaneTests(unittest.TestCase):
         self.assertEqual(data["transport"], "mcp-controlled")
         self.assertIn("--allow-writes", data["config_snippet"])
 
+    def test_cli_activate_default_session_aligns_with_default_mcp_check(self):
+        from core.mcp_server import AdeptoryMcpServer
+
+        kit = self._ready_kit()
+        code, out, err = self._run(["activate", "cli-kit", "--root", str(self.root)])
+        self.assertEqual(code, 0, err)
+        activated = json.loads(out)
+        self.assertEqual(activated["session"], "default")
+
+        NoteStore(self.root).add(Observation(
+            "obs-aligned", kit.id, kit.subject,
+            "Footer uses /assets/logo.svg", "Read footer.html", "cli-test",
+            "2026-11-01T00:00:00Z", "2099-01-01T00:00:00Z", ["/assets/logo.svg"],
+        ))
+        server = AdeptoryMcpServer(root=self.root, allow_writes=False)
+        resp = server.handle_message({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "adeptory_check",
+                "arguments": {"action": {"operation": "delete", "asset": "/assets/logo.svg"}},
+            },
+        })
+        self.assertFalse(resp["result"]["isError"])
+        checked = json.loads(resp["result"]["content"][0]["text"])
+        self.assertEqual(checked["decision"], "ask")
+        self.assertIn("obs-aligned", checked["observation_ids"])
+
+    def test_readonly_cli_commands_do_not_create_nonexistent_workspace_dirs(self):
+        missing = Path(self.temp.name).resolve() / "never-created-root"
+        self.assertFalse(missing.exists())
+
+        code, out, err = self._run(["list", "--root", str(missing)])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["kits"], [])
+        self.assertFalse(missing.exists())
+        self.assertFalse((missing / "kits").exists())
+
+        code, out, err = self._run(["why", "--root", str(missing)])
+        self.assertEqual(code, 0, err)
+        self.assertFalse(missing.exists())
+
+        code, _out, err = self._run([
+            "check", "--operation", "read", "--asset", "/a", "--root", str(missing),
+        ])
+        self.assertEqual(code, 2)
+        self.assertFalse(missing.exists())
+
+    def test_cli_check_verifies_mounted_session_subject(self):
+        self._ready_kit()
+        code, _out, err = self._run(["activate", "cli-kit", "--root", str(self.root)])
+        self.assertEqual(code, 0, err)
+        # Corrupt persisted mounted subject relative to current kit.subject
+        SessionStore(self.root).save("default", {"kit_id": "cli-kit", "subject": "Stale subject"})
+        code, _out, err = self._run([
+            "check", "--operation", "delete", "--asset", "/assets/logo.svg",
+            "--root", str(self.root),
+        ])
+        self.assertEqual(code, 2)
+        self.assertIn("mounted subject differs", json.loads(err)["error"])
+
+    def test_export_and_validate_succeed_without_pyyaml(self):
+        import sys
+
+        self._ready_kit()
+        dest = Path(self.temp.name).resolve() / "no-yaml-export"
+        with patch.dict(sys.modules, {"yaml": None}):
+            code, out, err = self._run([
+                "export", "--root", str(self.root), "--kit", "cli-kit", "--destination", str(dest),
+            ])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {"export": str(dest)})
+            self.assertTrue((dest / "kit.yaml").is_file())
+            parsed = json.loads((dest / "kit.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["id"], "cli-kit")
+
+            code, out, err = self._run(["validate", "--kit", str(dest)])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["kit_id"], "cli-kit")
+
 
 if __name__ == "__main__":
     unittest.main()

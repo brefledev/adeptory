@@ -1,12 +1,14 @@
 """Prepare and safely upgrade local native-profile distributions."""
-import json
 import hashlib
+import importlib.metadata
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import uuid
 
@@ -23,10 +25,42 @@ PLUGIN_CODE_DIRS = ('core', 'adapter_hermes', 'skills', 'docs')
 STARTER_PRESERVED_NAMES = ('starter-kit.json', 'starter-authority.json', 'starter-library')
 
 
+def _bundled_plugin_asset_root():
+    """Locate plugin root assets bundled inside an installed wheel."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    candidates = []
+    try:
+        dist = importlib.metadata.distribution('adeptory')
+        for rel in dist.files or ():
+            if rel.name == 'plugin.yaml' and 'adeptory' in rel.parts:
+                located = Path(dist.locate_file(rel)).resolve()
+                if located.is_file():
+                    candidates.append(located.parent)
+                    break
+    except Exception:
+        pass
+    for base in (Path(sysconfig.get_path('data')), Path(sys.prefix)):
+        candidates.append((base / 'share' / 'adeptory' / 'plugin').resolve())
+    for parent in pkg_root.parents:
+        candidate = parent / 'share' / 'adeptory' / 'plugin'
+        if candidate.is_dir():
+            candidates.append(candidate.resolve())
+            break
+    for candidate in candidates:
+        if (candidate / '__init__.py').is_file() and (candidate / 'plugin.yaml').is_file():
+            return candidate
+    return None
+
+
 def plugin_version(source_repo=None):
     """Read the plugin version dynamically from plugin.yaml."""
     root = Path(source_repo).resolve() if source_repo is not None else Path(__file__).resolve().parents[1]
-    for candidate in (root / 'plugin.yaml', root / 'adapter_hermes' / 'plugin.yaml'):
+    candidates = [root / 'plugin.yaml', root / 'adapter_hermes' / 'plugin.yaml']
+    if source_repo is None:
+        asset_root = _bundled_plugin_asset_root()
+        if asset_root is not None:
+            candidates.append(asset_root / 'plugin.yaml')
+    for candidate in candidates:
         if candidate.is_file():
             text = candidate.read_text(encoding='utf8')
             try:
@@ -44,18 +78,15 @@ def plugin_version(source_repo=None):
     raise KitError('cannot determine plugin version from plugin.yaml')
 
 
-def _plugin_code_files(plugin_root):
-    plugin_root = Path(plugin_root).resolve()
-    for required in ('__init__.py', 'plugin.yaml', 'core', 'adapter_hermes'):
-        if not (plugin_root / required).exists():
-            raise KitError(f'plugin source is missing required path: {required}')
-    files = []
-    for name in PLUGIN_TOP_FILES:
-        candidate = plugin_root / name
+def _collect_tree(base_root, folder_names, top_files=()):
+    base_root = Path(base_root).resolve()
+    pairs = []
+    for name in top_files:
+        candidate = base_root / name
         if candidate.is_file() or candidate.is_symlink():
-            files.append(candidate)
-    for folder in PLUGIN_CODE_DIRS:
-        directory = plugin_root / folder
+            pairs.append((candidate, Path(name)))
+    for folder in folder_names:
+        directory = base_root / folder
         if directory.is_symlink():
             raise KitError('plugin source contains a symlinked directory')
         if directory.is_dir():
@@ -63,11 +94,46 @@ def _plugin_code_files(plugin_root):
                 if '__pycache__' in path.parts or path.suffix == '.pyc':
                     continue
                 if path.is_file() or path.is_symlink():
-                    files.append(path)
-    for source in files:
-        if source.is_symlink() or not source.resolve().is_relative_to(plugin_root):
+                    pairs.append((path, path.relative_to(base_root)))
+    for source, _rel in pairs:
+        if source.is_symlink() or not source.resolve().is_relative_to(base_root):
             raise KitError('plugin bundle contains an escaping source path')
-    return files
+    return pairs
+
+
+def _plugin_code_files(plugin_root):
+    plugin_root = Path(plugin_root).resolve()
+    for required in ('__init__.py', 'plugin.yaml', 'core', 'adapter_hermes'):
+        if not (plugin_root / required).exists():
+            raise KitError(f'plugin source is missing required path: {required}')
+    return [source for source, _rel in _collect_tree(plugin_root, PLUGIN_CODE_DIRS, PLUGIN_TOP_FILES)]
+
+
+def _resolve_plugin_bundle_files(source_repo=None):
+    """Return (source_path, relative_target_path) pairs from a repo checkout or installed wheel."""
+    if source_repo is not None:
+        plugin_root = Path(source_repo).resolve()
+        if not plugin_root.is_dir():
+            raise KitError(f'plugin source directory does not exist: {plugin_root}')
+        return [(source, source.relative_to(plugin_root)) for source in _plugin_code_files(plugin_root)]
+
+    pkg_root = Path(__file__).resolve().parents[1]
+    if (pkg_root / '__init__.py').is_file() and (pkg_root / 'plugin.yaml').is_file():
+        return [(source, source.relative_to(pkg_root)) for source in _plugin_code_files(pkg_root)]
+
+    asset_root = _bundled_plugin_asset_root()
+    if asset_root is None:
+        raise KitError(
+            'plugin bundle assets are unavailable in this installation; '
+            'pass --source <repo> or reinstall adeptory with bundled plugin assets'
+        )
+    for required in ('core', 'adapter_hermes'):
+        candidate = pkg_root / required
+        if candidate.is_symlink() or not candidate.is_dir():
+            raise KitError(f'installed package is missing required directory: {required}')
+    asset_files = _collect_tree(asset_root, ('skills', 'docs'), PLUGIN_TOP_FILES)
+    code_files = _collect_tree(pkg_root, ('core', 'adapter_hermes'))
+    return asset_files + code_files
 
 
 def _verify_upgraded_plugin(profile_home, target_plugin):
@@ -217,11 +283,8 @@ def upgrade_profile(profile_root, source_repo=None, *, backup_dir=None):
         if existing.is_symlink() or not existing.resolve().is_relative_to(target_plugin.resolve()):
             raise KitError('installed plugin directory contains an escaping path')
 
-    plugin_root = Path(source_repo).resolve() if source_repo is not None else Path(__file__).resolve().parents[1]
-    if not plugin_root.is_dir():
-        raise KitError(f'plugin source directory does not exist: {plugin_root}')
-    source_files = _plugin_code_files(plugin_root)
-    new_version = plugin_version(plugin_root)
+    source_pairs = _resolve_plugin_bundle_files(source_repo)
+    new_version = plugin_version(source_repo)
     previous_version = plugin_version(target_plugin) if (target_plugin / 'plugin.yaml').is_file() else None
 
     saved_backup = None
@@ -244,8 +307,8 @@ def upgrade_profile(profile_root, source_repo=None, *, backup_dir=None):
 
         staged = work_path / 'staged'
         staged.mkdir()
-        for source in source_files:
-            copy = staged / source.relative_to(plugin_root)
+        for source, rel_path in source_pairs:
+            copy = staged / rel_path
             copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, copy)
 
@@ -276,7 +339,7 @@ def upgrade_profile(profile_root, source_repo=None, *, backup_dir=None):
         'plugin_dir': str(target_plugin),
         'previous_version': previous_version,
         'version': new_version,
-        'upgraded_files': len(source_files),
+        'upgraded_files': len(source_pairs),
         'preserved_starter': preserved_starter,
         'verified': True,
         'rolled_back': False,
@@ -396,11 +459,9 @@ def prepare(store, library, kit_id, profile_name, host_settings=None):
     destination = library.root / '_profile-bundles' / (profile_name + '-' + uuid.uuid4().hex[:8])
     store.export(kit_id, destination)
     shutil.copy2(destination / 'runtime' / 'SOUL.md', destination / 'SOUL.md')
-    plugin_root = Path(__file__).resolve().parents[1]
     target = destination / 'plugins' / 'adeptory'
-    files = _plugin_code_files(plugin_root)
-    for source in files:
-        copy = target / source.relative_to(plugin_root)
+    for source, rel_path in _resolve_plugin_bundle_files():
+        copy = target / rel_path
         copy.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, copy)
     starter = kit.to_dict()
@@ -426,7 +487,7 @@ def prepare(store, library, kit_id, profile_name, host_settings=None):
         if selection:
             config['model'] = selection
     (destination / 'config.yaml').write_text(yaml.safe_dump(config), encoding='utf8')
-    manifest = {'name': profile_name, 'version': plugin_version(plugin_root), 'description': kit.goal,
+    manifest = {'name': profile_name, 'version': plugin_version(), 'description': kit.goal,
                 'hermes_requires': '>=0.23.1',
                 'distribution_owned': ['SOUL.md', 'config.yaml', 'plugins']}
     (destination / 'distribution.yaml').write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf8')

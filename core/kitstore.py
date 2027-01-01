@@ -214,6 +214,8 @@ class KitStore:
         ``library.lock`` before ``store._lock()``. ``KitStore`` never acquires
         ``library.lock`` while holding ``_lock()``.
         """
+        if self.readonly:
+            raise KitError("kit store is open in read-only mode")
         database = self._path(".adeptory-kit-writer.sqlite")
         marker = self._path(".adeptory-write.lock")
         for path in (database, marker):
@@ -295,7 +297,7 @@ class KitStore:
             self._validated_kit = (kit_id, raw)
         return kit
 
-    def save(self, kit, *, allow_adoption_carryover=True, author_transport=None):
+    def save(self, kit, *, allow_adoption_carryover=True, author_transport=None, _sync_roadmap=True):
         if self.readonly:
             raise KitError("kit store is open in read-only mode")
         content = deepcopy(kit)
@@ -344,7 +346,7 @@ class KitStore:
             else:
                 kit.adoption = AdoptionRecord()
                 self._write(path, kit.to_dict())
-        if self._lock_depth == 0:
+        if _sync_roadmap and self._lock_depth == 0:
             self.sync_capability_roadmap(kit.id)
         return kit
 
@@ -401,9 +403,14 @@ class KitStore:
         if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
             raise KitError("export destination must be empty")
         destination.mkdir(parents=True, exist_ok=True)
-        import yaml
         data = kit.to_dict()
-        (destination / "kit.yaml").write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        try:
+            import yaml
+            serialized_kit = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+        except ImportError:
+            # Valid JSON is valid YAML 1.2 and keeps portable export working without PyYAML.
+            serialized_kit = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        (destination / "kit.yaml").write_text(serialized_kit, encoding="utf-8")
         (destination / "charter.md").write_text(
             f"# {kit.id}\n\n{kit.goal}\n\nSubject: {kit.subject}\n\n"
             + "Scope and boundaries\n\n```json\n" + json.dumps(kit.scope, indent=2) + "\n```\n\n"

@@ -27,8 +27,14 @@ def read_proposal(path, *, allowed_root):
         if target.suffix.lower() == ".json":
             return json.loads(text)
         if target.suffix.lower() in (".yaml", ".yml"):
-            import yaml
-            return yaml.safe_load(text)
+            try:
+                import yaml
+                return yaml.safe_load(text)
+            except ImportError:
+                try:
+                    return json.loads(text)
+                except ValueError as exc:
+                    raise KitError("YAML proposals require PyYAML; install adeptory[yaml] or use JSON") from exc
         raise KitError("proposal file must be JSON or YAML")
     except (OSError, ValueError) as exc:
         raise KitError(f"cannot read proposal: {exc}") from exc
@@ -58,7 +64,7 @@ class Builder:
         get_policy(transport)
         self.store = store
         self.transport = transport
-        self.library = library or KnowledgeLibrary(store.root / 'library')
+        self.library = library or KnowledgeLibrary(store.root / 'library', readonly=store.readonly)
         self.store.library = self.library
         self.plans = BuildPlan(self.library)
         self.library.on_change = self.bind_library

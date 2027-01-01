@@ -9,13 +9,16 @@ except ImportError:
 
 def read_settings(profile_home, settings=None):
     if settings is None:
-        import yaml
         try:
             text = (Path(profile_home) / 'config.yaml').read_text(encoding='utf8')
         except FileNotFoundError:
             return {}
         except (OSError, UnicodeError):
             raise KitError('Check that Hermes config.yaml is readable as UTF-8.') from None
+        try:
+            import yaml
+        except ImportError:
+            raise KitError('PyYAML is required to read Hermes config.yaml.') from None
         try:
             # An empty stream has no documents. An explicit null is a non-mapping.
             documents = yaml.safe_load_all(text)

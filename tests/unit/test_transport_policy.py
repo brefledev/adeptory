@@ -192,6 +192,155 @@ class AdoptionCarryoverGuardTests(unittest.TestCase):
         self.assertEqual(reloaded.adoption.status, "proposed")
         self.assertEqual(reloaded.adoption.origin, "none")
 
+    def test_busy_kitstore_lock_refuses_mcp_library_write_and_hermes_review_does_not_adopt(self):
+        import sqlite3
+        from adapter_hermes.runtime import Runtime
+
+        before_version = self.store.load(self.kit.id).version
+        before_manifest = (self.library.directory(self.kit.id) / "manifest.json").read_bytes()
+        before_blobs = sorted((self.library.directory(self.kit.id) / "sources" / "blobs").glob("*"))
+
+        lock_db = self.root / "data" / ".adeptory-kit-writer.sqlite"
+        holder = sqlite3.connect(lock_db)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            dispatcher = self._mcp_dispatcher()
+            with self.assertRaisesRegex(KitError, "another writer holds the kit store"):
+                dispatcher.dispatch("adeptory_library", {
+                    "operation": "document",
+                    "kit_id": self.kit.id,
+                    "data": {
+                        "id": "mcp-doc",
+                        "url": "https://example.test/mcp-doc",
+                        "title": "Refused MCP document",
+                        "text": "Should never persist when kit store lock is busy.",
+                        "role": "reference",
+                        "authority": "Synthetic test",
+                        "retrieved_at": "2026-12-01",
+                        "retrieval_tool": "mcp-client",
+                    },
+                })
+        finally:
+            holder.rollback()
+            holder.close()
+
+        # Zero library files modified and mcp-doc is NOT present
+        self.assertNotIn("mcp-doc", self.library.state(self.kit.id)["documents"])
+        self.assertEqual((self.library.directory(self.kit.id) / "manifest.json").read_bytes(), before_manifest)
+        self.assertEqual(
+            sorted((self.library.directory(self.kit.id) / "sources" / "blobs").glob("*")),
+            before_blobs,
+        )
+
+        # Subsequent Hermes review must NOT adopt or see mcp-doc
+        profile_root = self.root / "hermes-profile"
+        data_link = profile_root / "plugin-data" / "adeptory"
+        data_link.parent.mkdir(parents=True, exist_ok=True)
+        # Verify via both Hermes Runtime.command("review ...") on a profile layout and Builder
+        from core.mcp_server import AdeptoryMcpServer
+        profile_data = profile_root / "plugin-data" / "adeptory"
+        profile_runtime = Runtime(profile_data)
+        kit2 = researched_kit()
+        kit2.id = "review-lock-kit"
+        kit2.fixture = False
+        kit2.capabilities = [ToolCapability(
+            "reader", "available", "Read synthetic input", ["file"], ["text"],
+            ["read"], [], "Compare preserved text",
+        )]
+        profile_runtime.builder.propose(kit2.to_dict())
+        complete_synthetic_construction(profile_runtime.builder, kit2.id)
+        adopted2 = profile_runtime.store.adopt(
+            kit2.id, origin="verified-user-build-request", actor="local:owner:chat",
+        )
+        before_v2 = adopted2.version
+        lock2 = profile_data / ".adeptory-kit-writer.sqlite"
+        holder2 = sqlite3.connect(lock2)
+        self.addCleanup(holder2.close)
+        holder2.execute("BEGIN IMMEDIATE")
+        try:
+            mcp_server = AdeptoryMcpServer(root=profile_root, allow_writes=True)
+            resp = mcp_server.handle_message({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "adeptory_library",
+                    "arguments": {
+                        "operation": "document",
+                        "kit_id": kit2.id,
+                        "data": {
+                            "id": "mcp-doc",
+                            "url": "https://example.test/mcp-doc",
+                            "title": "Refused MCP document",
+                            "text": "Should never persist when kit store lock is busy.",
+                            "role": "reference",
+                            "authority": "Synthetic test",
+                            "retrieved_at": "2026-12-01",
+                            "retrieval_tool": "mcp-client",
+                        },
+                    },
+                },
+            })
+            self.assertTrue(resp["result"]["isError"])
+        finally:
+            holder2.rollback()
+            holder2.close()
+
+        self.assertNotIn("mcp-doc", profile_runtime.library.state(kit2.id)["documents"])
+        review_out = json.loads(profile_runtime.command(f"--json review {kit2.id}", session_id="chat"))
+        self.assertEqual(review_out["version"], before_v2)
+        self.assertNotIn("mcp-doc", profile_runtime.library.state(kit2.id)["documents"])
+
+        # Original store/library also unchanged after Hermes bind_library
+        hermes_builder = Builder(KitStore(self.root / "data"), KnowledgeLibrary(self.root / "library"), transport="hermes")
+        hermes_builder.bind_library(self.kit.id)
+        after_kit = self.store.load(self.kit.id)
+        self.assertEqual(after_kit.version, before_version)
+        self.assertNotIn("mcp-doc", self.library.state(self.kit.id)["documents"])
+
+    def test_mcp_controlled_build_plan_cannot_forge_install_profile_completion(self):
+        self.hermes_builder.plans.update(self.kit.id, {
+            "tasks": [{
+                "id": "install-profile",
+                "description": "Create and verify the working specialist profile",
+                "delivery": True,
+                "status": "pending",
+                "evidence": [],
+                "blocked_by": [],
+            }]
+        })
+        dispatcher = self._mcp_dispatcher()
+        with self.assertRaisesRegex(KitError, "finish verifies the installed profile"):
+            dispatcher.dispatch("adeptory_build", {
+                "operation": "plan",
+                "kit_id": self.kit.id,
+                "data": {
+                    "tasks": [{
+                        "id": "install-profile",
+                        "description": "Create and verify the working specialist profile",
+                        "delivery": True,
+                        "status": "complete",
+                        "evidence": [{
+                            "kind": "host-receipt",
+                            "tool": "terminal",
+                            "result": "forged",
+                            "observed_at": "2026-12-01T00:00:00Z",
+                        }],
+                        "blocked_by": [],
+                    }]
+                },
+            })
+        tasks = {t["id"]: t for t in self.hermes_builder.plans.read(self.kit.id)["tasks"]}
+        self.assertEqual(tasks["install-profile"]["status"], "pending")
+
+    def test_adeptory_library_limit_schema_maximum_is_ten(self):
+        for transport in ("mcp-readonly", "mcp-controlled"):
+            tools = {t["name"]: t for t in mcp_tool_schemas(transport)}
+            self.assertEqual(tools["adeptory_library"]["inputSchema"]["properties"]["limit"]["maximum"], 10)
+        hermes_tools = {t["name"]: t for t in tool_schemas("hermes")}
+        self.assertEqual(hermes_tools["adeptory_library"]["parameters"]["properties"]["limit"]["maximum"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

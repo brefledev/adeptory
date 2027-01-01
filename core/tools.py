@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import sqlite3
 import uuid
 
 from .model import KitError, Observation
@@ -192,7 +193,7 @@ def _all_tool_specs(transport="hermes"):
         "document_id": text,
         "offset": {"type": "integer", "minimum": 0},
         "chars": {"type": "integer", "minimum": 1, "maximum": 20000},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10},
     }
     if any(op in library_ops for op in ("document", "entry")):
         library_properties["data"] = {"type": "object"}
@@ -407,7 +408,7 @@ class ToolDispatcher:
         subject = state.get("subject") if not kit_id else kit.subject
         if subject != kit.subject:
             raise KitError("mounted subject differs from current kit")
-        return kit, {"kit_id": kit.id, "subject": kit.subject, **state}
+        return kit, {**state, "kit_id": kit.id, "subject": kit.subject}
 
     def _record_note(self, kit, text, evidence, keywords):
         now = datetime.now(timezone.utc)
@@ -440,7 +441,10 @@ class ToolDispatcher:
         if name == "adeptory_build":
             operation = args.get("operation", "status")
             if operation == "start":
-                scope = dict(args.get("scope") or {})
+                raw_scope = args.get("scope")
+                if raw_scope is not None and not isinstance(raw_scope, dict):
+                    raise KitError("scope must be an object")
+                scope = dict(raw_scope or {})
                 default_delivery = "profile" if self.transport == "hermes" else "current-chat"
                 scope.setdefault("delivery", default_delivery)
                 if scope["delivery"] not in {"profile", "current-chat"}:
@@ -459,12 +463,20 @@ class ToolDispatcher:
                 if kit.fixture:
                     raise KitError("builder tools cannot modify evaluation fixtures")
                 if operation == "plan":
-                    data = args["data"]
+                    data = args.get("data")
+                    if not isinstance(data, dict):
+                        raise KitError("build plan data must be an object")
+                    questions = data.get("questions", [])
+                    if not isinstance(questions, list) or any(not isinstance(q, dict) for q in questions):
+                        raise KitError("build plan questions must be a list of objects")
+                    tasks = data.get("tasks", [])
+                    if not isinstance(tasks, list) or any(not isinstance(t, dict) for t in tasks):
+                        raise KitError("build plan tasks must be a list of objects")
                     on_plan = self._build_hooks.get("plan")
                     if on_plan is not None:
                         return on_plan(kit, data, session_id)
                     existing_questions = {q["id"]: q for q in self.builder.plans.read(kit.id)["questions"]}
-                    for question in data.get("questions", []):
+                    for question in questions:
                         old = existing_questions.get(question.get("id"), {})
                         resolution = question.get("resolution")
                         if resolution and resolution != old.get("resolution") and (
@@ -481,6 +493,8 @@ class ToolDispatcher:
                                 "Use a new question ID for a changed question; "
                                 "its earlier answer belongs to the original question."
                             )
+                    if any(t.get("id") == "install-profile" and t.get("status") == "complete" for t in tasks):
+                        raise KitError("finish verifies the installed profile and completes its delivery task")
                     result = self.builder.plans.update(kit.id, data)
                     return {**result, "receipt_origin": origin_tag}
                 if operation == "progress":
@@ -609,13 +623,18 @@ class ToolDispatcher:
         kit, state = self._resolve_mounted(effective_session, kit_id=explicit_kit_id)
 
         if name == "adeptory_note":
-            payload = asdict(self._record_note(kit, args["text"], args["evidence"], args.get("keywords", [])))
+            keywords = args.get("keywords", [])
+            if not isinstance(keywords, list):
+                raise KitError("keywords must be a list")
+            payload = asdict(self._record_note(kit, args["text"], args["evidence"], keywords))
             if self.transport != "hermes":
                 payload["receipt_origin"] = origin_tag
             return payload
 
         if name == "adeptory_check":
-            action = args["action"]
+            action = args.get("action")
+            if not isinstance(action, dict):
+                raise KitError("action must be an object")
             observations = self.notes.relevant(kit.id, state["subject"], encode_json(action))
             payload = asdict(check_consequences(kit, action, observations))
             if self.transport != "hermes":
@@ -628,5 +647,5 @@ class ToolDispatcher:
         """Run dispatch and return a JSON string with structured gap errors."""
         try:
             return encode_json(self.dispatch(name, args, session_id=session_id))
-        except (ValueError, TypeError, KeyError, OSError) as exc:
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
             return encode_json({"error": str(exc), "status": "gap"})
