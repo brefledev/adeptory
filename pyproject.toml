@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adeptory"
+version = "0.2.0"
+description = "Build specialists with researched libraries, working procedures and verified tools."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Brennan Flentge" },
+]
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6,<7"]
+mcp = ["mcp>=1.0"]
+all = ["PyYAML>=6,<7", "mcp>=1.0"]
+
+[project.scripts]
+adeptory = "core.cli:main"
+adeptory-mcp = "core.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["core*", "adapter_hermes*"]
+
+[tool.setuptools.data-files]
+"share/adeptory/plugin" = ["__init__.py", "plugin.yaml", "README.md", "LICENSE"]
+"share/adeptory/plugin/skills/build" = ["skills/build/SKILL.md"]

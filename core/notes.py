@@ -28,6 +28,8 @@ class NoteStore:
         if not all(isinstance(x, str) and x.strip() for x in
                    [observation.subject, observation.text, observation.evidence, observation.origin]):
             raise KitError("observation requires subject, text, evidence and origin")
+        if not isinstance(observation.keywords, list) or any(not isinstance(k, str) for k in observation.keywords):
+            raise KitError("observation keywords must be a list of strings")
         if observation.status != "unverified":
             raise KitError("observations enter as unverified leads")
         if timestamp(observation.expires_at) <= timestamp(observation.at):

@@ -65,6 +65,16 @@ class _LibraryWriterLock:
             self.thread.release()
 
 
+class _ReadOnlyLibraryLock:
+    """Guard lock used when KnowledgeLibrary is opened read-only."""
+
+    def __enter__(self):
+        raise KitError('knowledge library is open in read-only mode')
+
+    def __exit__(self, *error):
+        return False
+
+
 def _writer_lock(root):
     with _WRITER_LOCKS_GUARD:
         lock = _WRITER_LOCKS.get(root)
@@ -99,10 +109,11 @@ def required_text(data, *keys):
 
 
 class KnowledgeLibrary:
-    """A library belongs to one Hermes profile; searches stay inside one specialist."""
-    def __init__(self, root):
+    """A library belongs to one workspace or profile; searches stay inside one specialist."""
+    def __init__(self, root, *, readonly=False):
         self.root = Path(root).resolve()
-        self.lock = _writer_lock(self.root)
+        self.readonly = bool(readonly)
+        self.lock = _ReadOnlyLibraryLock() if self.readonly else _writer_lock(self.root)
         self.on_change = None
         self.on_change_transaction = None
         self._cache_lock = threading.RLock()
@@ -110,6 +121,9 @@ class KnowledgeLibrary:
         self._cached_fingerprint = None
         self._root_index_cache = {}
 
+    def _require_writable(self):
+        if self.readonly:
+            raise KitError('knowledge library is open in read-only mode')
     def _change_transaction(self, kit_id):
         if self.on_change is not None and self.on_change_transaction is not None:
             return self.on_change_transaction(kit_id)
@@ -174,6 +188,7 @@ class KnowledgeLibrary:
         return self._decode_manifest(kit_id, self._manifest_bytes(kit_id))
 
     def _save(self, kit_id, state, changed=None):
+        self._require_writable()
         base = self.directory(kit_id)
         atomic_json(base / 'manifest.json', state)
         db = sqlite3.connect(base / 'index.sqlite')
@@ -294,6 +309,7 @@ class KnowledgeLibrary:
             index_path.write_bytes(rendered_bytes)
 
     def initialize(self, kit_id, goal, subject):
+        self._require_writable()
         with self.lock:
             state = self.state(kit_id)
             state.update(goal=goal, subject=subject)
@@ -301,6 +317,7 @@ class KnowledgeLibrary:
 
     def write_capability_roadmap(self, kit):
         """Render the current capability records without changing knowledge evidence."""
+        self._require_writable()
         with self.lock:
             base = self.directory(kit.id)
             base.mkdir(parents=True, exist_ok=True)
@@ -349,6 +366,9 @@ class KnowledgeLibrary:
             return data
 
     def document(self, kit_id, data):
+        self._require_writable()
+        if not isinstance(data, dict):
+            raise KitError('document data must be an object')
         data = deepcopy(data)
         if data.get('import_path'):
             incoming = (self.root / 'imports' / data.pop('import_path')).resolve()
@@ -400,6 +420,9 @@ class KnowledgeLibrary:
             return {k: v for k, v in document.items() if k != 'receipt'}
 
     def entry(self, kit_id, data):
+        self._require_writable()
+        if not isinstance(data, dict):
+            raise KitError('entry data must be an object')
         required_text(data, 'id', 'title', 'content', 'kind', 'applicability')
         valid_id(data['id'])
         if data['kind'] not in {'reference', 'procedure', 'diagnostic', 'law', 'example'}:
@@ -544,14 +567,84 @@ class KnowledgeLibrary:
                                    or any(dependency['review_required'] for dependency in dependencies),
                 'retrieval': 'Use read on this ID for current source states and further dependencies.'}
 
+    def _format_search_results(self, kit_id, state, rows):
+        matches = []
+        for identity, kind, excerpt in rows:
+            if kind == 'entry':
+                matches.append({**self._entry_context(state, identity), 'result_kind': 'entry',
+                                'read_parameters': {'operation': 'read', 'entry_id': identity}})
+            else:
+                source = self.source_state(state['documents'][identity])
+                matches.append({'id': identity, 'title': source['title'], 'result_kind': 'document',
+                                'source_states': [source], 'review_required': True,
+                                'matching_excerpt': excerpt,
+                                'evidence_status': 'source-search lead; read the relevant source context and dependencies before drawing conclusions',
+                                'read_parameters': {'operation': 'document_read', 'document_id': identity}})
+        return {'matches': matches,
+                'coverage': self._coverage(kit_id, state),
+                'method': 'SQLite FTS5 lexical search; qualified entries first, then source leads'}
+
+    def _search_in_memory(self, kit_id, state, words, limit):
+        if not state['documents'] and not state['entries']:
+            return {'matches': [], 'coverage': self._coverage(kit_id, state)}
+        db = sqlite3.connect(':memory:')
+        try:
+            db.execute('create virtual table knowledge using fts5(id UNINDEXED,title,aliases,body,kind UNINDEXED)')
+            for document in state['documents'].values():
+                db.execute('insert into knowledge values(?,?,?,?,?)',
+                           (document['id'], document['title'], document.get('role', ''),
+                            self._original(kit_id, document), 'document'))
+            for entry in state['entries'].values():
+                db.execute('insert into knowledge values(?,?,?,?,?)',
+                           (entry['id'], entry['title'], ' '.join(entry.get('aliases', [])),
+                            json.dumps(entry, ensure_ascii=False), 'entry'))
+            match = ' OR '.join('"' + word + '"' for word in words)
+            rows = db.execute('select id,kind,snippet(knowledge,3,"[", "]","...",40) '
+                              'from knowledge where knowledge match ? '
+                              'order by case kind when \'entry\' then 0 else 1 end, '
+                              'bm25(knowledge,0,5,3,1,0) limit ?', (match, limit)).fetchall()
+        finally:
+            db.close()
+        return self._format_search_results(kit_id, state, rows)
+
     def search(self, kit_id, query, limit=5):
         if type(limit) is not int or not 1 <= limit <= 10:
             raise KitError('search limit must be between 1 and 10')
+        if not isinstance(query, str):
+            raise KitError('search query must be text')
         words = [word for word in re.findall(r'[\w-]+', query) if word.lower() not in SEARCH_STOPWORDS]
         if not words:
             return {'matches': [], 'coverage': self.status(kit_id),
                     'query_gap': 'Use a task, symptom, professional term, field or source title.'}
-        path = self.directory(kit_id) / 'index.sqlite'
+        kit_dir = self.directory(kit_id)
+        path = kit_dir / 'index.sqlite'
+        if self.readonly:
+            state = self.state(kit_id)
+            if path.is_symlink() or (path.exists() and not path.resolve().is_relative_to(kit_dir.resolve())):
+                raise KitError('library index cannot be redirected')
+            if not path.is_file() or path.stat().st_size == 0:
+                return self._search_in_memory(kit_id, state, words, limit)
+            uri = path.resolve().as_uri() + '?mode=ro&immutable=1'
+            db = None
+            try:
+                db = sqlite3.connect(uri, uri=True)
+                columns = [row[1] for row in db.execute('pragma table_info(knowledge)')]
+                if 'kind' not in columns:
+                    rows = None
+                else:
+                    match = ' OR '.join('"' + word + '"' for word in words)
+                    rows = db.execute('select id,kind,snippet(knowledge,3,"[", "]","...",40) '
+                                      'from knowledge where knowledge match ? '
+                                      'order by case kind when \'entry\' then 0 else 1 end, '
+                                      'bm25(knowledge,0,5,3,1,0) limit ?', (match, limit)).fetchall()
+            except sqlite3.OperationalError:
+                rows = None
+            finally:
+                if db is not None:
+                    db.close()
+            if rows is None:
+                return self._search_in_memory(kit_id, state, words, limit)
+            return self._format_search_results(kit_id, state, rows)
         if not path.exists():
             return {'matches': [], 'coverage': self.status(kit_id)}
         with self.lock:
@@ -570,21 +663,7 @@ class KnowledgeLibrary:
                                   'bm25(knowledge,0,5,3,1,0) limit ?', (match, limit)).fetchall()
             finally:
                 db.close()
-            matches = []
-            for identity, kind, excerpt in rows:
-                if kind == 'entry':
-                    matches.append({**self._entry_context(state, identity), 'result_kind': 'entry',
-                                    'read_parameters': {'operation': 'read', 'entry_id': identity}})
-                else:
-                    source = self.source_state(state['documents'][identity])
-                    matches.append({'id': identity, 'title': source['title'], 'result_kind': 'document',
-                                    'source_states': [source], 'review_required': True,
-                                    'matching_excerpt': excerpt,
-                                    'evidence_status': 'source-search lead; read the relevant source context and dependencies before drawing conclusions',
-                                    'read_parameters': {'operation': 'document_read', 'document_id': identity}})
-            return {'matches': matches,
-                    'coverage': self._coverage(kit_id, state),
-                    'method': 'SQLite FTS5 lexical search; qualified entries first, then source leads'}
+            return self._format_search_results(kit_id, state, rows)
 
     def status(self, kit_id):
         return self._coverage(kit_id, self.state(kit_id))
@@ -606,6 +685,7 @@ class KnowledgeLibrary:
 
     def import_batch(self, kit_id, filename, limit=10):
         """Resume a prepared corpus without sending every document through model context."""
+        self._require_writable()
         if type(limit) is not int or not 1 <= limit <= 25:
             raise KitError('import batch limit must be between 1 and 25')
         path = (self.root / 'imports' / filename).resolve()

@@ -27,6 +27,7 @@ try:
     from ..core.rules import check_consequences
     from ..core.select import is_adopted, select_context
     from ..core.session_store import PERSISTED_SESSION_FIELDS, SessionStore
+    from ..core.tools import ToolDispatcher, encode_json as encoded, tool_schemas
 except ImportError:
     from core.builder import Builder
     from core.kitstore import KitStore
@@ -36,15 +37,9 @@ except ImportError:
     from core.rules import check_consequences
     from core.select import is_adopted, select_context
     from core.session_store import PERSISTED_SESSION_FIELDS, SessionStore
+    from core.tools import ToolDispatcher, encode_json as encoded, tool_schemas
 
 MAX_RECEIPTS_PER_SESSION = 100
-
-
-def encoded(value):
-    if hasattr(value, "to_dict"):
-        value = value.to_dict()
-    return json.dumps(value, ensure_ascii=False, indent=2,
-                      default=lambda item: asdict(item) if is_dataclass(item) else str(item))
 
 
 def _resume_requested(message):
@@ -78,6 +73,26 @@ class Runtime:
         self.construction = Construction(self.root, self.builder, self._session)
         self.lock = threading.RLock()
         self.fixture_harness = fixture_harness is True
+        self.dispatcher = ToolDispatcher(
+            store=self.store,
+            library=self.library,
+            builder=self.builder,
+            notes=self.notes,
+            transport="hermes",
+            session_store=self.session_store,
+            get_session=self._session,
+            mounted_resolver=self._mounted,
+            build_hooks={
+                "start": self._tool_build_start,
+                "plan": self._tool_build_plan,
+                "progress": self._tool_build_progress,
+                "question": self._tool_build_question,
+                "bundle": self._tool_build_bundle,
+                "refresh_profile": self._tool_build_refresh_profile,
+                "finish": self._finish_build,
+                "lookup": self._tool_lookup_hook,
+            },
+        )
         self.starter_id = None
         starter = Path(__file__).resolve().parents[1] / 'starter-kit.json'
         if starter.is_file():
@@ -581,168 +596,78 @@ class Runtime:
                 if isinstance(raw_args, str) and raw_args else '')
             return "Adeptory needs attention: " + presentation.text(message) + saved + presentation.next_step(recovery)
 
+    def _tool_build_start(self, kit, scope, session_id):
+        if scope['delivery'] == 'profile':
+            self.builder.plans.update(kit.id, {'tasks': [{
+                'id': 'install-profile', 'description': 'Create and verify the working specialist profile',
+                'delivery': True, 'status': 'pending', 'evidence': [], 'blocked_by': []}]})
+        if session_id:
+            self._session(session_id).update(guided=True, building_id=kit.id)
+            self.construction.start(session_id, kit.id)
+        return {
+            **kit.to_dict(),
+            'construction': self.construction.progress(session_id, kit.id),
+            'continue_building': (
+                'Call todo_list with native_tasks now. Complete the supported library, claims, workflows, '
+                'observed capability setup and independent demonstration; then install/verify the profile '
+                'and call finish. Keep working through every independent task in this turn.'
+            ),
+        }
+
+    def _tool_build_plan(self, kit, data, session_id):
+        existing_questions = {q['id']: q for q in self.builder.plans.read(kit.id)['questions']}
+        for question in data.get('questions', []):
+            old = existing_questions.get(question.get('id'), {})
+            resolution = question.get('resolution')
+            if resolution and resolution != old.get('resolution') and (
+                    question.get('requires_user') or old.get('requires_user')
+                    or (isinstance(resolution, dict) and resolution.get('origin') == 'native-user-response')):
+                raise KitError('Record a required user answer through the native clarify question; model text cannot supply human provenance.')
+            if old.get('resolution') and question.get('question') != old.get('question'):
+                raise KitError('Use a new question ID for a changed question; its earlier answer belongs to the original question.')
+        self.construction.validate_evidence(session_id, data)
+        if any(t.get('id') == 'install-profile' and t.get('status') == 'complete'
+               for t in data.get('tasks', [])):
+            raise KitError('finish verifies the installed profile and completes its delivery task')
+        self.builder.plans.update(kit.id, data)
+        return self.construction.progress(session_id, kit.id)
+
+    def _tool_build_progress(self, kit, session_id):
+        return self.construction.progress(session_id, kit.id)
+
+    def _tool_build_question(self, kit, args, session_id):
+        return self.construction.question(
+            session_id, kit.id, args['data']['question_id'], args['data']['choices'])
+
+    def _tool_build_bundle(self, kit, args, session_id):
+        if not self.builder.status(kit.id)['ready_for_bundle']:
+            raise KitError('Complete the knowledge, supported workflow, tool setup and demonstration before packaging.')
+        kit = self._activate_built_request(kit, session_id)
+        state = self._session(session_id)
+        bundle = state.get('profile_bundle')
+        if (not bundle or state.get('profile_name') != args['profile_name']
+                or state.get('bundle_version') != kit.version):
+            bundle = prepare_profile(self.store, self.library, kit.id, args['profile_name'])
+            state.update(profile_name=args['profile_name'], profile_bundle=bundle,
+                         bundle_version=kit.version)
+            self.construction.save(session_id)
+        return bundle
+
+    def _tool_build_refresh_profile(self, kit, args, _session_id):
+        return refresh_profile(kit.id, args['profile_name'])
+
+    def _tool_lookup_hook(self, kit, session_id):
+        if session_id and not self._session(session_id).get('kit_id'):
+            self._session(session_id).update(guided=True, building_id=kit.id)
+
     def tool(self, name, args, session_id=None):
-        try:
-            if not isinstance(args, dict):
-                raise KitError("tool arguments must be an object")
-            if any(key in args for key in ("adoption", "origin", "actor", "fixture_harness")):
-                raise KitError("adoption metadata belongs to the user command path")
-            if name == "adeptory_build":
-                if args.get("operation", "status") == "start":
-                    scope = dict(args.get('scope') or {})
-                    scope.setdefault('delivery', 'profile')
-                    if scope['delivery'] not in {'profile', 'current-chat'}:
-                        raise KitError('scope.delivery must be profile or current-chat')
-                    kit = self.builder.start(args["goal"], args["subject"], scope)
-                    if scope['delivery'] == 'profile':
-                        self.builder.plans.update(kit.id, {'tasks': [{
-                            'id': 'install-profile', 'description': 'Create and verify the working specialist profile',
-                            'delivery': True, 'status': 'pending', 'evidence': [], 'blocked_by': []}]})
-                    if session_id:
-                        self._session(session_id).update(guided=True, building_id=kit.id)
-                        self.construction.start(session_id, kit.id)
-                    return encoded({**kit.to_dict(), 'construction': self.construction.progress(session_id, kit.id),
-                                    'continue_building': 'Call todo_list with native_tasks now. Complete the supported library, claims, workflows, observed capability setup and independent demonstration; then install/verify the profile and call finish. Keep working through every independent task in this turn.'})
-                if args.get('operation') in ('plan', 'progress', 'bundle', 'refresh_profile', 'finish', 'question'):
-                    kit = self._visible_kit(args['kit_id'], session_id)
-                    if kit.fixture:
-                        raise KitError('builder tools cannot modify evaluation fixtures')
-                    if args['operation'] == 'plan':
-                        data = args['data']
-                        existing_questions = {q['id']: q for q in self.builder.plans.read(kit.id)['questions']}
-                        for question in data.get('questions', []):
-                            old = existing_questions.get(question.get('id'), {})
-                            resolution = question.get('resolution')
-                            if resolution and resolution != old.get('resolution') and (
-                                    question.get('requires_user') or old.get('requires_user')
-                                    or (isinstance(resolution, dict) and resolution.get('origin') == 'native-user-response')):
-                                raise KitError('Record a required user answer through the native clarify question; model text cannot supply human provenance.')
-                            if old.get('resolution') and question.get('question') != old.get('question'):
-                                raise KitError('Use a new question ID for a changed question; its earlier answer belongs to the original question.')
-                        self.construction.validate_evidence(session_id, data)
-                        if any(t.get('id') == 'install-profile' and t.get('status') == 'complete'
-                               for t in data.get('tasks', [])):
-                            raise KitError('finish verifies the installed profile and completes its delivery task')
-                        self.builder.plans.update(kit.id, data)
-                        return encoded(self.construction.progress(session_id, kit.id))
-                    if args['operation'] == 'question':
-                        return encoded(self.construction.question(session_id, kit.id,
-                                       args['data']['question_id'], args['data']['choices']))
-                    if args['operation'] == 'bundle':
-                        if not self.builder.status(kit.id)['ready_for_bundle']:
-                            raise KitError('Complete the knowledge, supported workflow, tool setup and demonstration before packaging.')
-                        kit = self._activate_built_request(kit, session_id)
-                        state = self._session(session_id)
-                        bundle = state.get('profile_bundle')
-                        if (not bundle or state.get('profile_name') != args['profile_name']
-                                or state.get('bundle_version') != kit.version):
-                            bundle = prepare_profile(self.store, self.library, kit.id, args['profile_name'])
-                            state.update(profile_name=args['profile_name'], profile_bundle=bundle,
-                                         bundle_version=kit.version)
-                            self.construction.save(session_id)
-                        return encoded(bundle)
-                    if args['operation'] == 'refresh_profile':
-                        return encoded(refresh_profile(kit.id, args['profile_name']))
-                    if args['operation'] == 'finish':
-                        return encoded(self._finish_build(kit, args, session_id))
-                    return encoded(self.construction.progress(session_id, kit.id))
-                if args.get("operation", "status") != "status":
-                    raise KitError("build supports start, status, plan, progress, bundle, refresh_profile, question and finish")
-                return encoded(self._summary(self._visible_kit(args["kit_id"], session_id)))
-            if name == 'adeptory_library':
-                kit = self._visible_kit(args['kit_id'], session_id)
-                if kit.fixture:
-                    raise KitError('builder tools cannot access evaluation fixture libraries')
-                operation = args['operation']
-                if operation == 'document':
-                    result = self.library.document(kit.id, args['data'])
-                    return encoded({**result, 'kit_version': self.store.load(kit.id).version})
-                if operation == 'entry':
-                    result = self.library.entry(kit.id, args['data'])
-                    return encoded({**result, 'kit_version': self.store.load(kit.id).version})
-                if operation == 'search':
-                    return encoded(self.library.search(kit.id, args['query'], args.get('limit', 5)))
-                if operation == 'read':
-                    return encoded(self.library.read(kit.id, args['entry_id']))
-                if operation == 'document_read':
-                    return encoded(self.library.document_read(kit.id, args['document_id'], args.get('offset', 0), args.get('chars', 12000)))
-                if operation == 'status':
-                    return encoded(self.library.status(kit.id))
-                if operation == 'import':
-                    result = self.library.import_batch(kit.id, args['filename'], args.get('limit', 10))
-                    return encoded({**result, 'kit_version': self.store.load(kit.id).version})
-                raise KitError('library supports document, document_read, entry, search, read and status')
-            if name == "adeptory_propose":
-                data = args["data"]
-                if not isinstance(data, dict) or data.get("fixture"):
-                    raise KitError("proposals require a content object; the isolated harness owns fixtures")
-                if data.get("id") and self.store._kit_path(data["id"]).exists() and self.store.load(data["id"]).fixture:
-                    raise KitError("model builder tools cannot revise evaluation fixtures")
-                return encoded(self._summary(self.builder.propose(data)))
-            if name == "adeptory_source":
-                if self.store.load(args["kit_id"]).fixture:
-                    raise KitError("model builder tools cannot write evaluation fixture sources")
-                return encoded(self._summary(self.builder.source(args["kit_id"], args["data"])))
-            if name == "adeptory_lookup":
-                if not args.get("kit_id"):
-                    active = self._session(session_id).get("kit_id") if session_id else None
-                    return encoded([self._summary(k) for k in self.store.list() if not k.fixture or k.id == active])
-                kit = self._visible_kit(args["kit_id"], session_id)
-                if session_id and not self._session(session_id).get('kit_id'):
-                    self._session(session_id).update(guided=True, building_id=kit.id)
-                section = args.get("section", "summary")
-                if section == "summary":
-                    return encoded(self._summary(kit))
-                data = kit.to_dict()
-                if section not in {"sources", "claims", "workflow", "capabilities", "data_map", "rules", "scope", "pending_choices", "gaps", "adoption"}:
-                    raise KitError("unknown package section")
-                records = data[section]
-                if isinstance(records, list):
-                    if args.get("record_id"):
-                        records = [r for r in records if isinstance(r, dict) and r.get("id") == args["record_id"]]
-                    offset, limit = args.get("offset", 0), args.get("limit", 1)
-                    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 5:
-                        raise KitError("offset must be nonnegative and limit between 1 and 5")
-                    total = len(records)
-                    records = records[offset:offset+limit]
-                    if section == "sources":
-                        for record in records:
-                            excerpt = record["excerpt"]
-                            start = args.get("excerpt_offset", 0)
-                            if type(start) is not int or start < 0:
-                                raise KitError("excerpt_offset must be nonnegative")
-                            record["excerpt"] = excerpt[start:start+1500]
-                            record["excerpt_window"] = {"offset": start, "total_chars": len(excerpt), "returned_chars": len(record["excerpt"])}
-                    return encoded({"id": kit.id, "version": kit.version, "section": section, "total": total, "records": records})
-                return encoded({"id": kit.id, "version": kit.version, "section": section, "value": records})
-            kit, state = self._mounted(session_id)
-            if name == "adeptory_note":
-                return encoded(asdict(self._note(kit, args["text"], args["evidence"],
-                                                 args.get("keywords", []), "model-tool-unverified")))
-            if name == "adeptory_check":
-                action = args["action"]
-                observations = self.notes.relevant(kit.id, state["subject"], encoded(action))
-                return encoded(asdict(check_consequences(kit, action, observations)))
-            raise KitError("unknown Adeptory tool")
-        except (ValueError, TypeError, KeyError, OSError) as exc:
-            return encoded({"error": str(exc), "status": "gap"})
+        return self.dispatcher.call_json(name, args, session_id=session_id)
 
     def _summary(self, kit):
-        result = self.builder.status(kit.id)
-        result.pop("provenance", None)
-        result.pop("tools", None)
-        result.pop("scope", None)
-        result["record_ids"] = {name: [item.id for item in getattr(kit, name)]
-                                for name in ("sources", "claims", "workflow", "capabilities")}
-        return result
+        return self.dispatcher.summary(kit)
 
     def _visible_kit(self, kit_id, session_id):
-        kit = self.store.load(kit_id)
-        if kit.fixture:
-            active = self._session(session_id) if session_id else {}
-            if active.get("kit_id") != kit.id or active.get("subject") != kit.subject or not is_adopted(kit):
-                raise KitError("evaluation fixtures are unavailable to unmounted builder sessions")
-        return kit
+        return self.dispatcher.visible_kit(kit_id, session_id)
 
     def _note(self, kit, text, evidence, keywords, origin):
         now = datetime.now(timezone.utc)
@@ -963,106 +888,10 @@ class Runtime:
 def register(ctx):
     from plugins.plugin_storage import plugin_data_dir
     runtime = Runtime(plugin_data_dir("adeptory"), context=ctx)
-    fields = {
-        "adeptory_build": {"operation": {"type": "string", "enum": ["start", "status", "plan", "progress", "bundle", "refresh_profile", "question", "finish"]},
-                           "goal": {"type": "string"}, "subject": {"type": "string"},
-                           "scope": {"type": "object", "properties": {
-                               "delivery": {"type": "string", "enum": ["profile", "current-chat"],
-                                            "description": "Default profile creates a separate installed specialist."}}},
-                           "kit_id": {"type": "string"},
-                           "profile_name": {"type": "string"},
-                           "data": {"type": "object", "description": "Plan fields: outcomes, requirements, questions, tasks. Completed tasks require evidence."}},
-        "adeptory_library": {
-            "operation": {"type": "string", "enum": ["document", "document_read", "entry", "search", "read", "status", "import"]},
-            "kit_id": {"type": "string"}, "data": {"type": "object"},
-            "query": {"type": "string"}, "entry_id": {"type": "string"},
-            "document_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
-            "filename": {"type": "string", "description": "Prepared UTF-8 corpus JSON relative to this profile library/imports"},
-            "chars": {"type": "integer", "minimum": 1, "maximum": 20000},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 25}},
-        "adeptory_propose": {"data": {"type": "object", "description": "Portable proposed kit content"}},
-        "adeptory_source": {"kit_id": {"type": "string"}, "data": {
-            "type": "object", "properties": {
-                "id": {"type": "string"}, "url": {"type": "string"},
-                "title": {"type": "string"}, "retrieved_at": {"type": "string"},
-                "excerpt": {"type": "string"}, "locator": {"type": "string"},
-                "retrieval_tool": {"type": "string"},
-                "effective_or_published": {"type": ["string", "null"], "description": "ISO date/timestamp or null when unavailable"},
-                "quality": {"type": "string", "enum": ["primary", "secondary", "user", "unknown"]},
-                "limitations": {"type": "array", "items": {"type": "string"}},
-                "jurisdiction": {"type": ["string", "null"]},
-                "receipt": {"type": "object"}},
-            "required": ["id", "url", "title", "retrieved_at", "excerpt", "locator", "retrieval_tool"],
-            "additionalProperties": False}},
-        "adeptory_lookup": {"kit_id": {"type": "string"},
-                            "section": {"type": "string", "enum": ["summary", "sources", "claims", "workflow", "capabilities", "data_map", "rules", "scope", "pending_choices", "gaps", "adoption"]},
-                            "record_id": {"type": "string"}, "offset": {"type": "integer"},
-                            "limit": {"type": "integer"}, "excerpt_offset": {"type": "integer"}},
-        "adeptory_note": {"text": {"type": "string"}, "evidence": {"type": "string"},
-                          "keywords": {"type": "array", "items": {"type": "string"}}},
-        "adeptory_check": {"action": {"type": "object", "properties": {
-            "operation": {"type": "string", "enum": ["delete", "remove", "unlink", "read"]},
-            "asset": {"type": "string"}}, "required": ["operation", "asset"],
-            "additionalProperties": False, "description": "Exact proposed operation and asset; this tool performs no action"}},
-    }
-    text = {"type": "string"}
-    strings = {"type": "array", "items": text}
-    fields['adeptory_build']['data']['properties'] = {
-        'native_receipt_id': text,
-        'native_completion_receipt_id': text,
-        'native_verification': {
-            'type': 'object',
-            'description': 'Independent comparison of the actual generated-profile task; actual_result is the exact final stream result text.',
-            'properties': {**{key: text for key in ('input', 'input_provenance', 'actual_result',
-                'expected_result', 'expected_provenance', 'comparison')},
-                'independent': {'type': 'boolean'}, 'passed': {'type': 'boolean'}},
-            'required': ['input', 'input_provenance', 'actual_result', 'expected_result',
-                         'expected_provenance', 'comparison', 'independent', 'passed'],
-            'additionalProperties': False}}
-    def record(properties, required):
-        return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
-    claim = record({"id": text, "text": text, "source_ids": strings,
-                    "support": {"type": "string", "enum": ["supported", "partial", "contradicted", "unverified"]},
-                    "review": {"type": "object"}, "contradictions": strings, "inference": {"type": "boolean"}},
-                   ["id", "text", "source_ids"])
-    workflow = record({"id": text, "instruction": text, "reason": text, "evidence_requirements": strings,
-                       "exceptions": strings, "priority": text, "consequence": text,
-                       "claim_ids": strings, "keywords": strings},
-                      ["id", "instruction", "reason", "evidence_requirements", "exceptions", "priority", "consequence", "claim_ids"])
-    capability = record({"id": text, "readiness": {"type": "string", "enum": ["available", "configurable", "build-required", "missing"]},
-                         "why": text, "inputs": strings, "outputs": strings, "access": strings,
-                         "setup": strings, "verification": text},
-                        ["id", "readiness", "why", "inputs", "outputs", "access", "setup", "verification"])
-    data_mapping = record({"key": text, "meaning": text, "mechanism": text, "decision": text,
-                           "priority": text, "consequence": text, "exceptions": strings,
-                           "evidence": {"type": "array", "items": text,
-                                        "description": "Existing source, claim or workflow IDs supporting this mapping"}},
-                          ["key", "meaning", "mechanism", "decision", "priority", "consequence", "exceptions", "evidence"])
-    fields["adeptory_propose"]["data"] = record({
-        "id": text, "goal": text, "subject": text, "version": {"type": "integer"},
-        "schema_version": {"type": "integer", "enum": [1]}, "fixture": {"type": "boolean"},
-        "scope": {"type": "object"}, "sources": {"type": "array", "items": fields["adeptory_source"]["data"]},
-        "claims": {"type": "array", "items": claim}, "workflow": {"type": "array", "items": workflow},
-        "capabilities": {"type": "array", "items": capability}, "data_map": {"type": "array", "items": data_mapping},
-        "pending_choices": strings, "adoption": {"type": "object", "description": "Keep status proposed and origin none; model tools cannot adopt"},
-        "rules": {"type": "array", "items": {"type": "object"}}, "gaps": strings}, ["id"])
-    descriptions = {
-        "adeptory_build": "Build a specialist from an ordinary goal. Start then persist outcomes, knowledge requirements, questions and construction tasks with plan; resume with progress. Research authority and instructional material proactively.",
-        "adeptory_library": "Build/search this profile's specialist library. document preserves full host-retrieved text with authority, role, dates and license. entry stores authored knowledge with exact source passages, applicability, exceptions and dependencies. search/read return intact entries and source freshness. Read the bundled build skill for the data contract.",
-        "adeptory_propose": "Create a kit with id/goal/subject, or update selected fields with id/current version. Omitted fields stay unchanged. Original build-request authorization continues within the same mission; changed missions reopen adoption.",
-        "adeptory_source": "Record a host-retrieved primary source with evidence and provenance.",
-        "adeptory_lookup": "Read package data by kit ID or list available packages.",
-        "adeptory_note": "Record an expiring unverified observation with evidence for the mounted subject.",
-        "adeptory_check": "Check declared asset-removal consequences against observation leads.",
-    }
-    for name, properties in fields.items():
+    for schema in tool_schemas("hermes"):
+        name = schema["name"]
         def handler(args, _name=name, session_id=None, **kwargs):
             return runtime.tool(_name, args, session_id)
-        required = {"adeptory_library": ['operation', 'kit_id'],
-                    "adeptory_propose": ["data"], "adeptory_source": ["kit_id", "data"],
-                    "adeptory_note": ["text", "evidence"], "adeptory_check": ["action"]}.get(name, [])
-        schema = {"name": name, "description": descriptions[name],
-                  "parameters": {"type": "object", "properties": properties, "required": required, "additionalProperties": False}}
         ctx.register_tool(name=name, toolset="adeptory", schema=schema, handler=handler)
     ctx.register_command("adeptory", runtime.command, description="Build a specialist with its own researched library and working procedures",
                          args_hint="build <describe your specialist>")
