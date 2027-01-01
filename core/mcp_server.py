@@ -19,7 +19,7 @@ from .workspace import package_version, resolve_workspace
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 _HTTP_HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*\s*:")
-_HTTP_HEADER_BYTES_RE = re.compile(rb"^[A-Za-z][A-Za-z0-9-]*\s*:")
+_HTTP_HEADER_BYTES_RE = re.compile(rb"^[A-Za-z\x80-\xff][A-Za-z0-9_.\-\x80-\xff]*\s*:")
 
 
 class _FramingError(ValueError):
@@ -298,7 +298,7 @@ class AdeptoryMcpServer:
         return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}")
 
     @staticmethod
-    def _read_framed_message(stream):
+    def _read_framed_message(stream, *, expected_framing=None):
         """Read either newline-delimited JSON-RPC (MCP stdio spec) or HTTP header-framed messages."""
         while True:
             line = stream.readline()
@@ -316,6 +316,11 @@ class AdeptoryMcpServer:
                     if _HTTP_HEADER_BYTES_RE.match(line.lstrip()):
                         header_decode_error = exc
                         is_header = True
+                    elif expected_framing == "content-length":
+                        raise _FramingError(
+                            f"Invalid UTF-8 in content-length stream: {exc}",
+                            framing="content-length",
+                        ) from exc
                     else:
                         raise
                 else:
@@ -351,31 +356,36 @@ class AdeptoryMcpServer:
                     header_lines.append(header_text.strip())
                 headers = {}
                 malformed_header = None
+                conflicting_length = False
                 for entry in header_lines:
                     if ":" not in entry:
-                        malformed_header = f"Malformed header: {entry}"
-                        break
+                        if malformed_header is None:
+                            malformed_header = f"Malformed header: {entry}"
+                        continue
                     name, value = entry.split(":", 1)
                     key = name.strip().lower()
                     val = value.strip()
                     if key == "content-length" and key in headers and headers[key] != val:
-                        malformed_header = "Conflicting Content-Length headers"
-                        break
+                        conflicting_length = True
+                        if malformed_header is None:
+                            malformed_header = "Conflicting Content-Length headers"
+                        continue
                     headers[key] = val
-                if header_decode_error is not None:
-                    raw_length = headers.get("content-length")
-                    if raw_length is not None:
-                        try:
-                            drain = int(raw_length)
-                        except ValueError:
-                            drain = -1
-                        if drain > 0:
-                            stream.read(drain)
-                    raise _FramingError(
-                        f"Invalid UTF-8 in header: {header_decode_error}",
-                        framing="content-length",
-                    ) from header_decode_error
-                if malformed_header is not None:
+                if header_decode_error is not None or malformed_header is not None:
+                    if not conflicting_length:
+                        raw_length = headers.get("content-length")
+                        if raw_length is not None:
+                            try:
+                                drain = int(raw_length)
+                            except ValueError:
+                                drain = -1
+                            if drain > 0:
+                                stream.read(drain)
+                    if header_decode_error is not None:
+                        raise _FramingError(
+                            f"Invalid UTF-8 in header: {header_decode_error}",
+                            framing="content-length",
+                        ) from header_decode_error
                     raise _FramingError(malformed_header, framing="content-length")
                 raw_length = headers.get("content-length")
                 if raw_length is None:
@@ -406,6 +416,11 @@ class AdeptoryMcpServer:
                 else:
                     text = body
                 return text, "content-length"
+            if expected_framing == "content-length":
+                raise _FramingError(
+                    "Expected HTTP header frame in content-length stream",
+                    framing="content-length",
+                )
             return stripped, "newline"
 
     @staticmethod
@@ -432,10 +447,16 @@ class AdeptoryMcpServer:
         in_stream = stdin if stdin is not None else sys.stdin.buffer
         out_stream = stdout if stdout is not None else sys.stdout.buffer
         err_stream = stderr if stderr is not None else sys.stderr
+        session_framing = None
         while True:
             try:
-                raw_text, framing = self._read_framed_message(in_stream)
+                raw_text, framing = self._read_framed_message(
+                    in_stream,
+                    expected_framing=session_framing,
+                )
             except _FramingError as exc:
+                if exc.framing == "content-length":
+                    session_framing = "content-length"
                 print(f"adeptory-mcp read error: {exc}", file=err_stream, flush=True)
                 self._write_framed_message(
                     out_stream,
@@ -448,11 +469,13 @@ class AdeptoryMcpServer:
                 self._write_framed_message(
                     out_stream,
                     _jsonrpc_error(None, -32700, f"Parse error: {exc}"),
-                    framing="newline",
+                    framing=session_framing or "newline",
                 )
                 continue
             if raw_text is None:
                 return 0
+            if framing == "content-length":
+                session_framing = "content-length"
             try:
                 message = json.loads(raw_text)
             except (ValueError, RecursionError) as exc:

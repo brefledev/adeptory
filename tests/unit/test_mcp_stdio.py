@@ -694,6 +694,120 @@ class McpStdioServerTests(unittest.TestCase):
         self.assertEqual(frames2[1][1], "content-length")
         self.assertEqual(frames2[1][0], {"jsonrpc": "2.0", "id": 3, "result": {}})
 
+    def test_malformed_utf8_header_name_and_content_length_line_framing(self):
+        p1 = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
+        p2 = b'{"jsonrpc":"2.0","id":2,"method":"ping"}'
+        self.assertEqual(len(p1), 40)
+        self.assertEqual(len(p2), 40)
+
+        # Repro case 1: non-UTF-8 byte inside header name before valid Content-Length.
+        # Must emit ONE Content-Length-framed -32700 error, discard p1 without executing it,
+        # and then respond ONLY to p2 (id: 2) with Content-Length framing.
+        repro1 = (
+            b"Content-Typ\xff: json\r\n"
+            b"Content-Length: 40\r\n\r\n"
+            + p1
+            + b"Content-Length: 40\r\n\r\n"
+            + p2
+        )
+        proc1 = subprocess.run(
+            [sys.executable, "-m", "core.mcp_server", "--root", str(self.root), "--read-only"],
+            input=repro1,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(proc1.returncode, 0, proc1.stderr.decode("utf-8", errors="replace"))
+        self.assertTrue(proc1.stdout.startswith(b"Content-Length:"))
+        out1 = io.BytesIO(proc1.stdout)
+        frames1 = []
+        while True:
+            text, framing = AdeptoryMcpServer._read_framed_message(out1)
+            if text is None:
+                break
+            frames1.append((json.loads(text), framing))
+        self.assertEqual(len(frames1), 2)
+        self.assertEqual(frames1[0][1], "content-length")
+        self.assertEqual(frames1[0][0]["error"]["code"], -32700)
+        self.assertEqual(frames1[1][1], "content-length")
+        self.assertEqual(frames1[1][0], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+        # Repro case 2a: non-UTF-8 byte on Content-Length value line with orphaned body.
+        # Must emit only Content-Length-framed -32700 error(s), never newline-framed output,
+        # and must not execute p1.
+        repro2a = b"Content-Length: 40\xff\r\n\r\n" + p1
+        proc2a = subprocess.run(
+            [sys.executable, "-m", "core.mcp_server", "--root", str(self.root), "--read-only"],
+            input=repro2a,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(proc2a.returncode, 0, proc2a.stderr.decode("utf-8", errors="replace"))
+        self.assertTrue(proc2a.stdout.startswith(b"Content-Length:"))
+        out2a = io.BytesIO(proc2a.stdout)
+        frames2a = []
+        while True:
+            text, framing = AdeptoryMcpServer._read_framed_message(out2a)
+            if text is None:
+                break
+            frames2a.append((json.loads(text), framing))
+        self.assertGreaterEqual(len(frames2a), 1)
+        for payload, framing in frames2a:
+            self.assertEqual(framing, "content-length")
+            self.assertEqual(payload["error"]["code"], -32700)
+            self.assertIsNone(payload["id"])
+
+        # Repro case 2b: non-UTF-8 byte on Content-Length header name or value followed by next frame.
+        for bad_line in (b"Content-Length: 40\xff\r\n\r\n", b"Content-Length\xff: 40\r\n\r\n"):
+            with self.subTest(bad_line=bad_line):
+                stream = bad_line + b"Content-Length: 40\r\n\r\n" + p2
+                proc2b = subprocess.run(
+                    [sys.executable, "-m", "core.mcp_server", "--root", str(self.root), "--read-only"],
+                    input=stream,
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc2b.returncode, 0, proc2b.stderr.decode("utf-8", errors="replace"))
+                self.assertTrue(proc2b.stdout.startswith(b"Content-Length:"))
+                out2b = io.BytesIO(proc2b.stdout)
+                frames2b = []
+                while True:
+                    text, framing = AdeptoryMcpServer._read_framed_message(out2b)
+                    if text is None:
+                        break
+                    frames2b.append((json.loads(text), framing))
+                self.assertEqual(len(frames2b), 2)
+                self.assertEqual(frames2b[0][1], "content-length")
+                self.assertEqual(frames2b[0][0]["error"]["code"], -32700)
+                self.assertEqual(frames2b[1][1], "content-length")
+                self.assertEqual(frames2b[1][0], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+        # Existing newline-delimited non-UTF-8 JSON still emits newline-framed -32700 and recovers.
+        bad_newline = b'{"jsonrpc":"2.0","id":1,"method":"\xff"}\n' + p2 + b"\n"
+        proc_nl = subprocess.run(
+            [sys.executable, "-m", "core.mcp_server", "--root", str(self.root), "--read-only"],
+            input=bad_newline,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(proc_nl.returncode, 0, proc_nl.stderr.decode("utf-8", errors="replace"))
+        self.assertFalse(proc_nl.stdout.startswith(b"Content-Length:"))
+        out_nl = io.BytesIO(proc_nl.stdout)
+        frames_nl = []
+        while True:
+            text, framing = AdeptoryMcpServer._read_framed_message(out_nl)
+            if text is None:
+                break
+            frames_nl.append((json.loads(text), framing))
+        self.assertEqual(len(frames_nl), 2)
+        self.assertEqual(frames_nl[0][1], "newline")
+        self.assertEqual(frames_nl[0][0]["error"]["code"], -32700)
+        self.assertEqual(frames_nl[1][1], "newline")
+        self.assertEqual(frames_nl[1][0], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
 
 if __name__ == "__main__":
     unittest.main()
