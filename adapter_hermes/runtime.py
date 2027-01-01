@@ -63,10 +63,10 @@ def _resume_requested(message):
 
 class Runtime:
     def __init__(self, root, *, fixture_harness=False, context=None):
-        self.root = Path(root)
-        self.store = KitStore(root)
+        self.root = Path(root).resolve()
+        self.store = KitStore(self.root)
         profile = self.root.parent.parent if self.root.parent.name == 'plugin-data' else self.root
-        self.profile_home = profile
+        self.profile_home = profile.resolve()
         self.context = context
         self.library = KnowledgeLibrary(profile / 'library')
         self.builder = Builder(self.store, self.library)
@@ -152,18 +152,21 @@ class Runtime:
             state = self.sessions.get(session_id)
             if state is None:
                 return False
-            if not allow_mount_change:
-                persisted = self.session_store.load(session_id)
-                local_mount = expected_mount if expected_mount is not None else (
-                    state.get("kit_id"), state.get("subject"))
-                persisted_mount = (persisted.get("kit_id"), persisted.get("subject"))
-                if persisted.get("kit_id") and persisted_mount != local_mount:
-                    self._apply_persisted_session(state, persisted)
-                    self._session_raw[session_id] = self.session_store.read_bytes(session_id)
-                    return False
-            self.session_store.save(session_id, state)
-            self._session_raw[session_id] = self.session_store.read_bytes(session_id)
-            return True
+            if allow_mount_change:
+                self.session_store.save(session_id, state)
+                self._session_raw[session_id] = self.session_store.read_bytes(session_id)
+                return True
+            expected_kit_id, expected_subject = (
+                expected_mount if expected_mount is not None
+                else (state.get("kit_id"), state.get("subject"))
+            )
+            saved, raw, persisted = self.session_store.save_if_matching(
+                session_id, expected_kit_id, expected_subject, state
+            )
+            if not saved:
+                self._apply_persisted_session(state, persisted)
+            self._session_raw[session_id] = raw
+            return saved
 
     def _save_receipt_session(self, session_id, receipt, *, expected_mount=None):
         if not session_id:
@@ -172,18 +175,33 @@ class Runtime:
             state = self.sessions.get(session_id)
             if state is None:
                 return False
-            persisted = self.session_store.load(session_id)
-            local_mount = expected_mount if expected_mount is not None else (
-                state.get("kit_id"), state.get("subject"))
-            persisted_mount = (persisted.get("kit_id"), persisted.get("subject"))
-            if persisted.get("kit_id") and persisted_mount != local_mount:
+            expected_kit_id, expected_subject = (
+                expected_mount if expected_mount is not None
+                else (state.get("kit_id"), state.get("subject"))
+            )
+            raw_before = self.session_store.read_bytes(session_id)
+            persisted = self.session_store._decode(raw_before)
+            if (persisted.get("kit_id"), persisted.get("subject")) != (expected_kit_id, expected_subject):
                 self._apply_persisted_session(state, persisted)
-                self._session_raw[session_id] = self.session_store.read_bytes(session_id)
+                self._session_raw[session_id] = raw_before
+                return False
+            receipt_path = self._receipt(session_id, receipt)
+            candidate = dict(state)
+            candidate["receipt"] = receipt
+            saved, raw, current_persisted = self.session_store.save_if_matching(
+                session_id, expected_kit_id, expected_subject, candidate
+            )
+            if not saved:
+                if receipt_path is not None:
+                    try:
+                        receipt_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                self._apply_persisted_session(state, current_persisted)
+                self._session_raw[session_id] = raw
                 return False
             state["receipt"] = receipt
-            self._receipt(session_id, receipt)
-            self.session_store.save(session_id, state)
-            self._session_raw[session_id] = self.session_store.read_bytes(session_id)
+            self._session_raw[session_id] = raw
             return True
 
     def _session(self, session_id):
@@ -750,7 +768,7 @@ class Runtime:
             starter = self.store.load(self.starter_id)
             if is_adopted(starter):
                 state.update(kit_id=starter.id, subject=starter.subject)
-                self._save_session(session_id)
+                self._save_session(session_id, expected_mount=(None, None))
             else:
                 state.update(guided=True, building_id=self.starter_id)
         if re.search(r"\badeptory\b", str(user_message), re.IGNORECASE):
@@ -851,20 +869,24 @@ class Runtime:
             with self.lock:
                 current = self.sessions.get(session_id)
                 if current is not None:
-                    persisted = self.session_store.load(session_id)
-                    if persisted.get("kit_id") and (persisted.get("kit_id"), persisted.get("subject")) != mounted_before:
-                        self._apply_persisted_session(current, persisted)
-                        self._session_raw[session_id] = self.session_store.read_bytes(session_id)
+                    candidate = dict(current)
+                    candidate["receipt"] = {"status": "gap", "error": str(exc)}
+                    saved, raw, persisted = self.session_store.save_if_matching(
+                        session_id, mounted_before[0], mounted_before[1], candidate
+                    )
+                    if saved:
+                        current["receipt"] = candidate["receipt"]
                     else:
-                        current["receipt"] = {"status": "gap", "error": str(exc)}
-                        self._save_session(session_id, expected_mount=mounted_before)
+                        self._apply_persisted_session(current, persisted)
+                    self._session_raw[session_id] = raw
             return {"context": "Adeptory runtime gap: " + str(exc)}
 
     def _receipt(self, session_id, receipt):
         directory = self.root / "receipts" / hashlib.sha256(session_id.encode()).hexdigest()
         directory.mkdir(parents=True, exist_ok=True)
         name = f"{time.time_ns():020d}-{uuid.uuid4().hex[:12]}.json"
-        (directory / name).write_text(encoded(receipt), encoding="utf-8")
+        receipt_path = directory / name
+        receipt_path.write_text(encoded(receipt), encoding="utf-8")
         limit = self.max_receipts_per_session
         if limit is not None and limit > 0:
             files = sorted(directory.glob("*.json"))
@@ -874,6 +896,7 @@ class Runtime:
                         old.unlink()
                     except FileNotFoundError:
                         pass
+        return receipt_path
 
     def pre_tool_call(self, tool_name="", args=None, session_id=None, **kwargs):
         if session_id:

@@ -1,8 +1,11 @@
 """Tests for local-DM auth invariants and global library->kitstore lock ordering."""
 import json
+import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 
@@ -195,6 +198,78 @@ class LocalDmAuthInvariantTests(unittest.TestCase):
         self.assertIn("remain off", error)
         self.assertEqual(len(choices_prompted), 1)
 
+    def test_relative_profile_home_resolves_profile_name_for_runtime_and_conversation(self):
+        from adapter_hermes.conversation import start_reply
+
+        rel_profile = Path(self.temp.name) / "rel-profile"
+        (rel_profile / "plugin-data" / "adeptory").mkdir(parents=True, exist_ok=True)
+        prev_cwd = os.getcwd()
+        os.chdir(rel_profile)
+        self.addCleanup(os.chdir, prev_cwd)
+
+        rel_runtime = Runtime("plugin-data/adeptory")
+        self.assertEqual(rel_runtime.profile_home, rel_profile.resolve())
+        self.assertEqual(rel_runtime.profile_home.name, "rel-profile")
+
+        kit = researched_kit()
+        kit.fixture = False
+        kit.capabilities = [ToolCapability(
+            "reader", "available", "Read synthetic input", ["file"], ["text"],
+            ["read"], [], "Compare output",
+        )]
+        rel_runtime.builder.propose(kit.to_dict())
+        complete_synthetic_construction(rel_runtime.builder, kit.id)
+
+        wrong_source = self._local_source(chat_id="rel-chat", profile="wrong-profile")
+        rejected = json.loads(rel_runtime.command(
+            f"--json activate {kit.id}",
+            session_id="rel-chat",
+            session_key="local:dm:rel-chat",
+            platform="local",
+            source=wrong_source,
+        ))
+        self.assertIn("error", rejected)
+
+        right_source = self._local_source(chat_id="rel-chat", profile="rel-profile")
+        accepted = json.loads(rel_runtime.command(
+            f"--json activate {kit.id}",
+            session_id="rel-chat",
+            session_key="local:dm:rel-chat",
+            platform="local",
+            source=right_source,
+        ))
+        self.assertEqual(accepted["mounted"], kit.id)
+
+        choices_prompted = []
+
+        class FakeCtx:
+            profile_name = "rel-profile"
+
+            def inject_message(self, message, session_key=None):
+                return False
+
+            def ask_choice(self, prompt, options):
+                choices_prompted.append(prompt)
+                return "decline"
+
+        started, error = start_reply(
+            FakeCtx(), ".", "Build a helper",
+            session_id="rel-reply", session_key="local:dm:rel-reply",
+            platform="local", source=self._local_source(chat_id="rel-reply", profile="wrong-profile"),
+        )
+        self.assertFalse(started)
+        self.assertIn("permission", error)
+        self.assertEqual(choices_prompted, [])
+
+        started, error = start_reply(
+            FakeCtx(), ".", "Build a helper",
+            session_id="rel-reply", session_key="local:dm:rel-reply",
+            platform="local", source=self._local_source(chat_id="rel-reply", profile="rel-profile"),
+        )
+        self.assertFalse(started)
+        self.assertIn("remain off", error)
+        self.assertEqual(len(choices_prompted), 1)
+
 
 class GlobalLockOrderingTests(unittest.TestCase):
     def setUp(self):
@@ -263,7 +338,17 @@ class GlobalLockOrderingTests(unittest.TestCase):
             try:
                 barrier.wait(timeout=5)
                 for i in range(6):
-                    self.library.document(self.kit.id, document(f"doc-{i}", text=f"Rule text {i}"))
+                    for _retry in range(100):
+                        try:
+                            self.library.document(self.kit.id, document(f"doc-{i}", text=f"Rule text {i}"))
+                            break
+                        except KitError as exc:
+                            if "another writer" in str(exc) or "stale" in str(exc):
+                                time.sleep(0.005)
+                                continue
+                            raise
+                    else:
+                        raise AssertionError(f"library writer exhausted retries on doc-{i}")
             except BaseException as exc:
                 errors.append(exc)
 
@@ -271,7 +356,7 @@ class GlobalLockOrderingTests(unittest.TestCase):
             try:
                 barrier.wait(timeout=5)
                 for i in range(6):
-                    for _retry in range(10):
+                    for _retry in range(100):
                         try:
                             current = self.store.load(self.kit.id)
                             current.gaps = [f"gap-{i}"]
@@ -279,8 +364,11 @@ class GlobalLockOrderingTests(unittest.TestCase):
                             break
                         except KitError as exc:
                             if "another writer" in str(exc) or "stale" in str(exc):
+                                time.sleep(0.005)
                                 continue
                             raise
+                    else:
+                        raise AssertionError(f"store writer exhausted retries on gap-{i}")
             except BaseException as exc:
                 errors.append(exc)
 
@@ -293,6 +381,33 @@ class GlobalLockOrderingTests(unittest.TestCase):
         self.assertFalse(t1.is_alive(), "library writer thread deadlocked")
         self.assertFalse(t2.is_alive(), "store writer thread deadlocked")
         self.assertEqual(errors, [])
+
+    def test_import_batch_writes_zero_files_when_kit_store_lock_is_held(self):
+        incoming = self.library.root / "imports"
+        incoming.mkdir(parents=True, exist_ok=True)
+        items = [{"kind": "document", "data": document("locked-doc", text="Must not persist while locked.")}]
+        (incoming / "locked-corpus.json").write_text(json.dumps(items), encoding="utf8")
+
+        kit_dir = self.library.directory(self.kit.id)
+        before_manifest = (kit_dir / "manifest.json").read_bytes()
+        lock_db = self.store.root / ".adeptory-kit-writer.sqlite"
+        holder = sqlite3.connect(lock_db, timeout=0)
+        try:
+            holder.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(KitError, "another writer holds the kit store"):
+                self.library.import_batch(self.kit.id, "locked-corpus.json", limit=5)
+            self.assertEqual(len(list(kit_dir.glob("imports/*.json"))), 0)
+            self.assertEqual((kit_dir / "manifest.json").read_bytes(), before_manifest)
+            self.assertNotIn("locked-doc", self.library.state(self.kit.id)["documents"])
+        finally:
+            holder.close()
+
+        # After releasing the lock, import_batch succeeds cleanly
+        result = self.library.import_batch(self.kit.id, "locked-corpus.json", limit=5)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["cursor"], 1)
+        self.assertIn("locked-doc", self.library.state(self.kit.id)["documents"])
+        self.assertEqual(len(list(kit_dir.glob("imports/*.json"))), 1)
 
     def test_root_index_update_skips_reparsing_unchanged_sibling_manifests(self):
         second = self.builder.start("Second specialist", "Second subject")

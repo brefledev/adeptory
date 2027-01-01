@@ -232,10 +232,8 @@ class HermesProfileUpgradeTests(unittest.TestCase):
             for p in sorted(self.plugin_dir.rglob("*"))
             if p.is_file()
         }
-        # Put a working core package (including core/tools.py) into a user-site dir on sys.path
-        user_base = self.root / "user-site-base"
-        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-        site_dir = user_base / "lib" / py_ver / "site-packages"
+        # Put a working core package (including core/tools.py) into an external site dir on PYTHONPATH
+        site_dir = self.root / "external-site-packages"
         shutil.copytree(
             REPO_ROOT / "core",
             site_dir / "core",
@@ -243,8 +241,7 @@ class HermesProfileUpgradeTests(unittest.TestCase):
         )
         (site_dir / "core" / "tools.py").write_text("VALID_SITE_TOOLS = True\n", encoding="utf8")
 
-        env = {**os.environ, "PYTHONUSERBASE": str(user_base)}
-        env.pop("PYTHONPATH", None)
+        env = {**os.environ, "PYTHONPATH": str(site_dir)}
         probe = subprocess.run(
             [sys.executable, "-c", "import core.tools; assert core.tools.VALID_SITE_TOOLS"],
             cwd=str(self.root),
@@ -266,7 +263,7 @@ class HermesProfileUpgradeTests(unittest.TestCase):
             encoding="utf8",
         )
 
-        with patch.dict(os.environ, {"PYTHONUSERBASE": str(user_base)}):
+        with patch.dict(os.environ, {"PYTHONPATH": str(site_dir)}):
             with self.assertRaisesRegex(KitError, "rolled back"):
                 upgrade_profile(self.profile, source_repo=broken_repo)
 

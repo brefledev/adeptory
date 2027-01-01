@@ -1,6 +1,9 @@
 """Tests for atomic session persistence, reload re-verification, and receipt pruning."""
 import json
 from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -107,6 +110,59 @@ class SessionStoreUnitTests(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertTrue(files[0].resolve().is_relative_to((self.root / "sessions").resolve()))
         self.assertEqual(self.store.load("../../escape")["kit_id"], "kit-1")
+
+    def test_readonly_session_store_never_creates_lock_or_allows_writes(self):
+        ro_root = self.root / "ro-data"
+        ro_root.mkdir()
+        ro_store = SessionStore(ro_root, readonly=True)
+        self.assertIsNone(ro_store.read_bytes("missing"))
+        self.assertEqual(ro_store.load("missing"), {})
+        self.assertEqual(ro_store.list_sessions(), [])
+        self.assertFalse((ro_root / "sessions").exists())
+        with self.assertRaisesRegex(KitError, "read-only"):
+            ro_store.save("s1", {"kit_id": "kit-1", "subject": "S"})
+        with self.assertRaisesRegex(KitError, "read-only"):
+            ro_store.save_if_matching("s1", None, None, {"kit_id": "kit-1", "subject": "S"})
+        with self.assertRaisesRegex(KitError, "read-only"):
+            ro_store.delete("s1")
+        self.assertFalse((ro_root / "sessions").exists())
+
+    def test_save_if_matching_and_cross_process_lock_semantics(self):
+        self.store.save("cas-chat", {"kit_id": "kit-a", "subject": "Subject A"})
+        saved, raw, persisted = self.store.save_if_matching(
+            "cas-chat", "kit-a", "Subject A",
+            {"kit_id": "kit-a", "subject": "Subject A", "receipt": {"ok": True}},
+        )
+        self.assertTrue(saved)
+        self.assertIsNotNone(raw)
+        self.assertEqual(persisted["receipt"], {"ok": True})
+
+        # Mismatched expectation refuses overwrite and returns current persisted state
+        saved_bad, raw_bad, current = self.store.save_if_matching(
+            "cas-chat", "kit-stale", "Stale",
+            {"kit_id": "kit-stale", "subject": "Stale", "receipt": {"stale": True}},
+        )
+        self.assertFalse(saved_bad)
+        self.assertEqual(raw_bad, raw)
+        self.assertEqual(current["kit_id"], "kit-a")
+        self.assertEqual(self.store.load("cas-chat")["kit_id"], "kit-a")
+
+        # Holding the cross-process SQLite lock blocks another SessionStore with bounded timeout
+        lock_db = self.root / "sessions" / ".adeptory-session-writer.sqlite"
+        self.assertTrue(lock_db.is_file())
+        holder = sqlite3.connect(lock_db, timeout=0)
+        try:
+            holder.execute("BEGIN IMMEDIATE")
+            contender = SessionStore(self.root, lock_timeout=0.05)
+            with self.assertRaisesRegex(KitError, "another writer holds the session store"):
+                contender.save("cas-chat", {"kit_id": "kit-b", "subject": "Subject B"})
+            with self.assertRaisesRegex(KitError, "another writer holds the session store"):
+                contender.save_if_matching(
+                    "cas-chat", "kit-a", "Subject A",
+                    {"kit_id": "kit-a", "subject": "Subject A"},
+                )
+        finally:
+            holder.close()
 
 
 class RuntimeSessionPersistenceTests(unittest.TestCase):
@@ -240,6 +296,77 @@ class RuntimeSessionPersistenceTests(unittest.TestCase):
         self.assertEqual(persisted_after["subject"], "Other collection")
         self.assertNotIn("receipt", persisted_after)
         self.assertEqual(old.sessions["shared-chat"]["kit_id"], "other-kit")
+        after_receipts = list(receipt_dir.rglob("*.json")) if receipt_dir.exists() else []
+        self.assertEqual(len(after_receipts), len(before_receipts))
+
+    def test_cross_process_receipt_race_never_overwrites_newer_runtime_mount(self):
+        from unittest.mock import patch
+
+        _ready_kit(self.runtime, kit_id="first-kit")
+        other = Kit("other-kit", "Audit other records", "Other collection")
+        other.sources = [SourceRecord(
+            "guide", "https://example.test/other", "Other guide",
+            "2026-11-10", "Other values require explicit review.",
+            "Section 1", "host-web",
+        )]
+        other.claims = [Claim(
+            "other-values", "Flag other values for review.", ["guide"], "supported",
+            {"reviewer": "synthetic-reviewer", "reason": "Source states explicit review.",
+             "passage_checks": [{"source_id": "guide", "passage": other.sources[0].excerpt,
+                                 "reason": "Direct requirement."}]},
+        )]
+        other.workflow = [WorkflowStep(
+            "other-step", "Audit other values", "Ensure accuracy",
+            ["Audit log"], ["Ask when locked"], "first", "Review before write",
+            ["other-values"], ["other", "audit"],
+        )]
+        other.capabilities = [ToolCapability(
+            "reader", "available", "Read records", ["record"], ["report"],
+            ["read"], [], "Compare output",
+        )]
+        self.runtime.builder.propose(other.to_dict())
+        complete_synthetic_construction(self.runtime.builder, other.id)
+
+        old = Runtime(self.root)
+        ctx = _local_context("proc-race-chat")
+        self.assertIn("Activated", old.command("activate first-kit", **ctx))
+
+        repo_root = str(Path(__file__).resolve().parents[2])
+        child_code = (
+            "import sys; from types import SimpleNamespace; "
+            "from adapter_hermes.runtime import Runtime; "
+            "rt = Runtime(sys.argv[1]); "
+            "src = SimpleNamespace(platform=SimpleNamespace(value='local'), chat_type='dm', "
+            "chat_id='proc-race-chat', user_id='operator', is_bot=False, profile=None); "
+            "out = rt.command('activate other-kit', session_id='proc-race-chat', "
+            "session_key='local:dm:proc-race-chat', platform='local', source=src); "
+            "assert 'Activated' in out, out"
+        )
+        orig_receipt = old._receipt
+
+        def race_during_receipt(session_id, receipt):
+            path = orig_receipt(session_id, receipt)
+            proc = subprocess.run(
+                [sys.executable, "-c", child_code, str(self.root)],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return path
+
+        receipt_dir = self.root / "receipts"
+        before_receipts = list(receipt_dir.rglob("*.json")) if receipt_dir.exists() else []
+        with patch.object(old, "_receipt", side_effect=race_during_receipt):
+            old.pre_llm_call(session_id="proc-race-chat", user_message="inspect missing values")
+
+        persisted_after = SessionStore(self.root).load("proc-race-chat")
+        self.assertEqual(persisted_after["kit_id"], "other-kit")
+        self.assertEqual(persisted_after["subject"], "Other collection")
+        self.assertNotIn("receipt", persisted_after)
+        self.assertEqual(old.sessions["proc-race-chat"]["kit_id"], "other-kit")
         after_receipts = list(receipt_dir.rglob("*.json")) if receipt_dir.exists() else []
         self.assertEqual(len(after_receipts), len(before_receipts))
 

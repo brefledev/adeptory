@@ -1,4 +1,5 @@
 """Profile-owned, portable knowledge with intact evidence and retrieval context."""
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -103,10 +104,16 @@ class KnowledgeLibrary:
         self.root = Path(root).resolve()
         self.lock = _writer_lock(self.root)
         self.on_change = None
+        self.on_change_transaction = None
         self._cache_lock = threading.RLock()
         self._verified_manifest = None
         self._cached_fingerprint = None
         self._root_index_cache = {}
+
+    def _change_transaction(self, kit_id):
+        if self.on_change is not None and self.on_change_transaction is not None:
+            return self.on_change_transaction(kit_id)
+        return nullcontext()
 
     def fingerprint(self, kit_id):
         raw = self._manifest_bytes(kit_id)
@@ -378,15 +385,17 @@ class KnowledgeLibrary:
                             captured_at=now(), capture_status='host-reported',
                             revision=(old or {}).get('revision', 0) + (0 if old and old['sha256'] == digest else 1))
             base = self.directory(kit_id)
-            blob = base / document['text_path']
-            blob.parent.mkdir(parents=True, exist_ok=True)
-            if not blob.exists():
-                blob.write_bytes(data['text'].encode('utf8'))
-            if old and old != document:
-                atomic_json(base / 'sources' / 'history' / f"{data['id']}-{old['sha256']}.json", old)
-            state['documents'][data['id']] = document
-            self._save(kit_id, state, ('document', document['id']))
-            if self.on_change:
+            use_tx = self.on_change is not None and self.on_change_transaction is not None
+            with self._change_transaction(kit_id):
+                blob = base / document['text_path']
+                blob.parent.mkdir(parents=True, exist_ok=True)
+                if not blob.exists():
+                    blob.write_bytes(data['text'].encode('utf8'))
+                if old and old != document:
+                    atomic_json(base / 'sources' / 'history' / f"{data['id']}-{old['sha256']}.json", old)
+                state['documents'][data['id']] = document
+                self._save(kit_id, state, ('document', document['id']))
+            if not use_tx and self.on_change:
                 self.on_change(kit_id)
             return {k: v for k, v in document.items() if k != 'receipt'}
 
@@ -432,8 +441,10 @@ class KnowledgeLibrary:
             entry['updated_at'] = now()
             entry['support_status'] = 'authored-passages-linked'
             state['entries'][entry['id']] = entry
-            self._save(kit_id, state, ('entry', entry['id']))
-            if self.on_change:
+            use_tx = self.on_change is not None and self.on_change_transaction is not None
+            with self._change_transaction(kit_id):
+                self._save(kit_id, state, ('entry', entry['id']))
+            if not use_tx and self.on_change:
                 self.on_change(kit_id)
             return self.read(kit_id, entry['id'])
 
@@ -607,25 +618,29 @@ class KnowledgeLibrary:
             raise KitError('corpus must be an ordered list of document/entry items')
         job = self.directory(kit_id) / 'imports' / (digest + '.json')
         with self.lock:
-            progress = json.loads(job.read_text(encoding='utf8')) if job.exists() else {
-                'source_sha256': digest, 'cursor': 0, 'total': len(items), 'status': 'running'}
-            end = min(progress['cursor'] + limit, len(items))
-            while progress['cursor'] < end:
-                item = items[progress['cursor']]
-                try:
-                    if not isinstance(item, dict) or item.get('kind') not in {'document', 'entry'}:
-                        raise KitError('corpus item kind must be document or entry')
-                    if item['kind'] == 'document':
-                        self.document(kit_id, item['data'])
-                    else:
-                        self.entry(kit_id, item['data'])
-                except (KitError, KeyError, TypeError, OSError) as exc:
-                    progress.update(status='blocked', error=str(exc), updated_at=now())
+            with self._change_transaction(kit_id):
+                progress = json.loads(job.read_text(encoding='utf8')) if job.exists() else {
+                    'source_sha256': digest, 'cursor': 0, 'total': len(items), 'status': 'running'}
+                end = min(progress['cursor'] + limit, len(items))
+                blocked = False
+                while progress['cursor'] < end:
+                    item = items[progress['cursor']]
+                    try:
+                        if not isinstance(item, dict) or item.get('kind') not in {'document', 'entry'}:
+                            raise KitError('corpus item kind must be document or entry')
+                        if item['kind'] == 'document':
+                            self.document(kit_id, item['data'])
+                        else:
+                            self.entry(kit_id, item['data'])
+                    except (KitError, KeyError, TypeError, OSError) as exc:
+                        progress.update(status='blocked', error=str(exc), updated_at=now())
+                        atomic_json(job, progress)
+                        blocked = True
+                        break
+                    progress.update(cursor=progress['cursor'] + 1, updated_at=now(), status='running')
+                    progress.pop('error', None)
                     atomic_json(job, progress)
-                    return {**progress, 'library': self.status(kit_id)}
-                progress.update(cursor=progress['cursor'] + 1, updated_at=now(), status='running')
-                progress.pop('error', None)
-                atomic_json(job, progress)
-            progress['status'] = 'complete' if progress['cursor'] == len(items) else 'running'
-            atomic_json(job, progress)
+                if not blocked:
+                    progress['status'] = 'complete' if progress['cursor'] == len(items) else 'running'
+                    atomic_json(job, progress)
             return {**progress, 'library': self.status(kit_id)}
