@@ -538,6 +538,162 @@ class McpStdioServerTests(unittest.TestCase):
         # Subsequent ping still succeeds
         self.assertEqual(responses[2], {"jsonrpc": "2.0", "id": 12, "result": {}})
 
+    def test_readonly_wal_mode_search_creates_zero_sidecar_files_even_on_readonly_dir(self):
+        import os
+        import sqlite3
+        import stat
+        from unittest.mock import patch
+
+        kit_dir = self.root / "library" / "mcp-kit"
+        index_path = kit_dir / "index.sqlite"
+        db = sqlite3.connect(index_path)
+        try:
+            mode = db.execute("PRAGMA journal_mode=wal").fetchone()[0]
+            self.assertEqual(mode.lower(), "wal")
+            db.commit()
+        finally:
+            db.close()
+
+        self.assertEqual(sorted(kit_dir.glob("index.sqlite-*")), [])
+
+        ro_lib = KnowledgeLibrary(self.root / "library", readonly=True)
+        res = ro_lib.search("mcp-kit", "missing field", limit=5)
+        self.assertEqual(res["matches"][0]["id"], "missing-field-procedure")
+        self.assertEqual(sorted(kit_dir.glob("index.sqlite-*")), [])
+
+        # Also verify on a chmod a-w directory with WAL-mode index.sqlite
+        saved_dir_mode = stat.S_IMODE(kit_dir.stat().st_mode)
+        saved_file_mode = stat.S_IMODE(index_path.stat().st_mode)
+
+        def restore_modes():
+            if kit_dir.exists():
+                os.chmod(kit_dir, saved_dir_mode | 0o700)
+            if index_path.exists():
+                os.chmod(index_path, saved_file_mode | 0o600)
+
+        self.addCleanup(restore_modes)
+        os.chmod(index_path, saved_file_mode & ~0o222)
+        os.chmod(kit_dir, saved_dir_mode & ~0o222)
+        try:
+            res_ro_dir = ro_lib.search("mcp-kit", "missing field", limit=5)
+            self.assertEqual(res_ro_dir["matches"][0]["id"], "missing-field-procedure")
+            self.assertEqual(sorted(kit_dir.glob("index.sqlite-*")), [])
+        finally:
+            restore_modes()
+
+        # If SQLite raises OperationalError during readonly search, fall back cleanly to in-memory search
+        orig_connect = sqlite3.connect
+
+        def flaky_connect(target, *args, **kwargs):
+            if target != ":memory:":
+                raise sqlite3.OperationalError("unable to open wal database")
+            return orig_connect(target, *args, **kwargs)
+
+        with patch("core.library.sqlite3.connect", side_effect=flaky_connect):
+            fallback = ro_lib.search("mcp-kit", "missing field", limit=5)
+        self.assertEqual(fallback["matches"][0]["id"], "missing-field-procedure")
+        self.assertEqual(sorted(kit_dir.glob("index.sqlite-*")), [])
+
+    def test_non_string_keywords_rejected_in_note_tool_and_note_store(self):
+        from core.model import KitError
+
+        # Direct NoteStore.add rejects non-string or non-list keywords without writing
+        store = NoteStore(self.root)
+        before_notes = sorted((self.root / "notes").glob("*.json"))
+        for bad_keywords in ([123], ["ok", None], "not-a-list"):
+            with self.subTest(bad_keywords=bad_keywords):
+                with self.assertRaisesRegex(KitError, "keywords must be a list of strings"):
+                    store.add(Observation(
+                        "bad-note", self.kit.id, self.kit.subject,
+                        "Observation text", "Evidence", "mcp-tool-unverified",
+                        "2026-11-01T00:00:00Z", "2099-01-01T00:00:00Z",
+                        bad_keywords,
+                    ))
+        self.assertEqual(sorted((self.root / "notes").glob("*.json")), before_notes)
+
+        # MCP adeptory_note (--allow-writes) rejects non-string keywords and never poisons adeptory_check
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "adeptory_note",
+                        "arguments": {"text": "Bad keyword note", "evidence": "ev", "keywords": [123]}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "adeptory_note",
+                        "arguments": {"text": "Bad keyword note 2", "evidence": "ev", "keywords": ["valid", 42]}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "adeptory_check",
+                        "arguments": {"action": {"operation": "delete", "asset": "/assets/logo.svg"}}}},
+        ]
+        responses, stderr = self._run_subprocess(requests, extra_args=("--allow-writes",))
+        self.assertEqual(stderr, "")
+        for idx in (0, 1):
+            self.assertTrue(responses[idx]["result"]["isError"])
+            payload = json.loads(responses[idx]["result"]["content"][0]["text"])
+            self.assertIn("keywords must be a list of strings", payload["error"])
+        # Subsequent check still works cleanly and no malformed note was persisted
+        self.assertFalse(responses[2]["result"]["isError"])
+        checked = json.loads(responses[2]["result"]["content"][0]["text"])
+        self.assertEqual(checked["decision"], "ask")
+        self.assertEqual(sorted((self.root / "notes").glob("*.json")), before_notes)
+
+    def test_content_length_unicode_decode_error_emits_content_length_framed_parse_error(self):
+        ping = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8")
+        raw_stream = (
+            b"Content-Length: 4\r\n\r\n\xff\xfe\xfd\xfc"
+            + f"Content-Length: {len(ping)}\r\n\r\n".encode("ascii")
+            + ping
+        )
+        proc = subprocess.run(
+            [sys.executable, "-m", "core.mcp_server", "--root", str(self.root), "--read-only"],
+            input=raw_stream,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        self.assertTrue(proc.stdout.startswith(b"Content-Length:"))
+
+        out_stream = io.BytesIO(proc.stdout)
+        frames = []
+        while True:
+            text, framing = AdeptoryMcpServer._read_framed_message(out_stream)
+            if text is None:
+                break
+            frames.append((json.loads(text), framing))
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0][1], "content-length")
+        self.assertEqual(frames[0][0]["error"]["code"], -32700)
+        self.assertEqual(frames[1][1], "content-length")
+        self.assertEqual(frames[1][0], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+        # Also verify non-UTF-8 header line followed by Content-Length ping emits Content-Length frames for both
+        ping3 = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}).encode("utf-8")
+        bad_header_stream = (
+            b"Content-Type: \xff\xfe\r\nContent-Length: 2\r\n\r\n{}"
+            + f"Content-Length: {len(ping3)}\r\n\r\n".encode("ascii")
+            + ping3
+        )
+        proc2 = subprocess.run(
+            [sys.executable, "-m", "core.mcp_server", "--root", str(self.root), "--read-only"],
+            input=bad_header_stream,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr.decode("utf-8", errors="replace"))
+        self.assertTrue(proc2.stdout.startswith(b"Content-Length:"))
+        out_stream2 = io.BytesIO(proc2.stdout)
+        frames2 = []
+        while True:
+            text, framing = AdeptoryMcpServer._read_framed_message(out_stream2)
+            if text is None:
+                break
+            frames2.append((json.loads(text), framing))
+        self.assertEqual(len(frames2), 2)
+        self.assertEqual(frames2[0][1], "content-length")
+        self.assertEqual(frames2[0][0]["error"]["code"], -32700)
+        self.assertEqual(frames2[1][1], "content-length")
+        self.assertEqual(frames2[1][0], {"jsonrpc": "2.0", "id": 3, "result": {}})
+
 
 if __name__ == "__main__":
     unittest.main()

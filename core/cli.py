@@ -105,7 +105,7 @@ def _open_workspace(root_arg=None, profile_root=None, *, readonly=False):
     library = KnowledgeLibrary(library_root, readonly=readonly)
     builder = Builder(store, library, transport="cli-human")
     notes = NoteStore(data_root)
-    sessions = SessionStore(data_root)
+    sessions = SessionStore(data_root, readonly=readonly)
     return {
         "data_root": data_root,
         "library_root": library_root,
@@ -228,6 +228,7 @@ def _run_doctor(root_arg=None, profile_root=None):
     for lock_path, description in (
         (data_root / ".adeptory-kit-writer.sqlite", "kit store writer database"),
         (data_root / ".adeptory-write.lock", "kit store writer lock marker"),
+        (data_root / "sessions" / ".adeptory-session-writer.sqlite", "session store writer database"),
         (library_root / ".adeptory-writer.sqlite", "library writer database"),
     ):
         if lock_path.is_symlink():
@@ -266,7 +267,7 @@ def _run_doctor(root_arg=None, profile_root=None):
     sessions_dir = data_root / "sessions"
     if sessions_dir.is_dir():
         try:
-            session_store = SessionStore(data_root)
+            session_store = SessionStore(data_root, readonly=True)
             for item in session_store.list_sessions():
                 entry = {"session_id": item["session_id"], "kit_id": item.get("kit_id")}
                 if item.get("kit_id") and kits_dir.is_dir():

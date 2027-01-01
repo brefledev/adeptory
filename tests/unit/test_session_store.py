@@ -370,6 +370,70 @@ class RuntimeSessionPersistenceTests(unittest.TestCase):
         after_receipts = list(receipt_dir.rglob("*.json")) if receipt_dir.exists() else []
         self.assertEqual(len(after_receipts), len(before_receipts))
 
+    def test_cross_process_receipt_race_never_overwrites_newer_cli_activate_mount(self):
+        from unittest.mock import patch
+
+        _ready_kit(self.runtime, kit_id="first-kit")
+        other = Kit("other-kit", "Audit other records", "Other collection")
+        other.sources = [SourceRecord(
+            "guide", "https://example.test/other", "Other guide",
+            "2026-11-10", "Other values require explicit review.",
+            "Section 1", "host-web",
+        )]
+        other.claims = [Claim(
+            "other-values", "Flag other values for review.", ["guide"], "supported",
+            {"reviewer": "synthetic-reviewer", "reason": "Source states explicit review.",
+             "passage_checks": [{"source_id": "guide", "passage": other.sources[0].excerpt,
+                                 "reason": "Direct requirement."}]},
+        )]
+        other.workflow = [WorkflowStep(
+            "other-step", "Audit other values", "Ensure accuracy",
+            ["Audit log"], ["Ask when locked"], "first", "Review before write",
+            ["other-values"], ["other", "audit"],
+        )]
+        other.capabilities = [ToolCapability(
+            "reader", "available", "Read records", ["record"], ["report"],
+            ["read"], [], "Compare output",
+        )]
+        self.runtime.builder.propose(other.to_dict())
+        complete_synthetic_construction(self.runtime.builder, other.id)
+
+        old = Runtime(self.root)
+        ctx = _local_context("cli-race-chat")
+        self.assertIn("Activated", old.command("activate first-kit", **ctx))
+
+        repo_root = str(Path(__file__).resolve().parents[2])
+        orig_receipt = old._receipt
+
+        def race_cli_activate_during_receipt(session_id, receipt):
+            path = orig_receipt(session_id, receipt)
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "core.cli", "activate", "other-kit",
+                    "--root", str(self.root), "--session", "cli-race-chat",
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return path
+
+        receipt_dir = self.root / "receipts"
+        before_receipts = list(receipt_dir.rglob("*.json")) if receipt_dir.exists() else []
+        with patch.object(old, "_receipt", side_effect=race_cli_activate_during_receipt):
+            old.pre_llm_call(session_id="cli-race-chat", user_message="inspect missing values")
+
+        persisted_after = SessionStore(self.root).load("cli-race-chat")
+        self.assertEqual(persisted_after["kit_id"], "other-kit")
+        self.assertEqual(persisted_after["subject"], "Other collection")
+        self.assertNotIn("receipt", persisted_after)
+        self.assertEqual(old.sessions["cli-race-chat"]["kit_id"], "other-kit")
+        after_receipts = list(receipt_dir.rglob("*.json")) if receipt_dir.exists() else []
+        self.assertEqual(len(after_receipts), len(before_receipts))
+
 
 if __name__ == "__main__":
     unittest.main()

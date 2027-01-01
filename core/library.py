@@ -624,9 +624,10 @@ class KnowledgeLibrary:
                 raise KitError('library index cannot be redirected')
             if not path.is_file() or path.stat().st_size == 0:
                 return self._search_in_memory(kit_id, state, words, limit)
-            uri = path.resolve().as_uri() + '?mode=ro'
-            db = sqlite3.connect(uri, uri=True)
+            uri = path.resolve().as_uri() + '?mode=ro&immutable=1'
+            db = None
             try:
+                db = sqlite3.connect(uri, uri=True)
                 columns = [row[1] for row in db.execute('pragma table_info(knowledge)')]
                 if 'kind' not in columns:
                     rows = None
@@ -636,8 +637,11 @@ class KnowledgeLibrary:
                                       'from knowledge where knowledge match ? '
                                       'order by case kind when \'entry\' then 0 else 1 end, '
                                       'bm25(knowledge,0,5,3,1,0) limit ?', (match, limit)).fetchall()
+            except sqlite3.OperationalError:
+                rows = None
             finally:
-                db.close()
+                if db is not None:
+                    db.close()
             if rows is None:
                 return self._search_in_memory(kit_id, state, words, limit)
             return self._format_search_results(kit_id, state, rows)

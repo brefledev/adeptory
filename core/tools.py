@@ -624,8 +624,8 @@ class ToolDispatcher:
 
         if name == "adeptory_note":
             keywords = args.get("keywords", [])
-            if not isinstance(keywords, list):
-                raise KitError("keywords must be a list")
+            if not isinstance(keywords, list) or any(not isinstance(item, str) for item in keywords):
+                raise KitError("keywords must be a list of strings")
             payload = asdict(self._record_note(kit, args["text"], args["evidence"], keywords))
             if self.transport != "hermes":
                 payload["receipt_origin"] = origin_tag

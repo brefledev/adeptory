@@ -19,6 +19,7 @@ from .workspace import package_version, resolve_workspace
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 _HTTP_HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*\s*:")
+_HTTP_HEADER_BYTES_RE = re.compile(rb"^[A-Za-z][A-Za-z0-9-]*\s*:")
 
 
 class _FramingError(ValueError):
@@ -51,7 +52,7 @@ class AdeptoryMcpServer:
         self.library = KnowledgeLibrary(self.library_root, readonly=not allow_writes)
         self.builder = Builder(self.store, self.library, transport=self.transport)
         self.notes = NoteStore(self.data_root)
-        self.session_store = SessionStore(self.data_root)
+        self.session_store = SessionStore(self.data_root, readonly=True)
         self.dispatcher = ToolDispatcher(
             store=self.store,
             library=self.library,
@@ -303,36 +304,79 @@ class AdeptoryMcpServer:
             line = stream.readline()
             if not line:
                 return None, None
-            raw = line.decode("utf-8") if isinstance(line, (bytes, bytearray)) else line
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            if not stripped.startswith(("{", "[")) and _HTTP_HEADER_RE.match(stripped):
-                header_lines = [stripped]
+            header_decode_error = None
+            is_header = False
+            stripped = ""
+            if isinstance(line, (bytes, bytearray)):
+                if not line.strip():
+                    continue
+                try:
+                    raw = line.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    if _HTTP_HEADER_BYTES_RE.match(line.lstrip()):
+                        header_decode_error = exc
+                        is_header = True
+                    else:
+                        raise
+                else:
+                    stripped = raw.strip()
+                    is_header = bool(not stripped.startswith(("{", "[")) and _HTTP_HEADER_RE.match(stripped))
+            else:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                is_header = bool(not stripped.startswith(("{", "[")) and _HTTP_HEADER_RE.match(stripped))
+
+            if is_header:
+                header_lines = [] if header_decode_error is not None else [stripped]
                 # Drain all headers through the blank separator line before validating so
                 # invalid headers never corrupt subsequent stream framing.
                 while True:
                     header_line = stream.readline()
                     if not header_line:
                         break
-                    header_text = (
-                        header_line.decode("utf-8")
-                        if isinstance(header_line, (bytes, bytearray))
-                        else header_line
-                    )
-                    if not header_text.strip():
-                        break
+                    if isinstance(header_line, (bytes, bytearray)):
+                        if not header_line.strip():
+                            break
+                        try:
+                            header_text = header_line.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            if header_decode_error is None:
+                                header_decode_error = exc
+                            continue
+                    else:
+                        header_text = header_line
+                        if not header_text.strip():
+                            break
                     header_lines.append(header_text.strip())
                 headers = {}
+                malformed_header = None
                 for entry in header_lines:
                     if ":" not in entry:
-                        raise _FramingError(f"Malformed header: {entry}", framing="content-length")
+                        malformed_header = f"Malformed header: {entry}"
+                        break
                     name, value = entry.split(":", 1)
                     key = name.strip().lower()
                     val = value.strip()
                     if key == "content-length" and key in headers and headers[key] != val:
-                        raise _FramingError("Conflicting Content-Length headers", framing="content-length")
+                        malformed_header = "Conflicting Content-Length headers"
+                        break
                     headers[key] = val
+                if header_decode_error is not None:
+                    raw_length = headers.get("content-length")
+                    if raw_length is not None:
+                        try:
+                            drain = int(raw_length)
+                        except ValueError:
+                            drain = -1
+                        if drain > 0:
+                            stream.read(drain)
+                    raise _FramingError(
+                        f"Invalid UTF-8 in header: {header_decode_error}",
+                        framing="content-length",
+                    ) from header_decode_error
+                if malformed_header is not None:
+                    raise _FramingError(malformed_header, framing="content-length")
                 raw_length = headers.get("content-length")
                 if raw_length is None:
                     raise _FramingError("Missing Content-Length header", framing="content-length")
@@ -351,7 +395,16 @@ class AdeptoryMcpServer:
                 body = stream.read(length)
                 if len(body) < length:
                     return None, None
-                text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
+                if isinstance(body, (bytes, bytearray)):
+                    try:
+                        text = body.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise _FramingError(
+                            f"Invalid UTF-8 in message body: {exc}",
+                            framing="content-length",
+                        ) from exc
+                else:
+                    text = body
                 return text, "content-length"
             return stripped, "newline"
 
